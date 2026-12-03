@@ -1,14 +1,44 @@
 use sql
 use sqlite
 
-/// Opens the database and makes sure it has the tables this program needs.
+/// Returns production-ready SQLite open options: WAL journal mode, `NORMAL` synchronous
+/// durability, foreign keys enabled, and a 5-second busy timeout.
++ fn default_sqlite_options() sqlite.OpenOptions {
+    return sqlite.OpenOptions {
+        journal: sqlite.Journal.wal
+        synchronous: sqlite.Synchronous.normal
+        busy_timeout_ms: 5000
+        foreign_keys: true
+    }
+}
+
+/// Opens a SQLite connection without running migrations.
+///
+/// Worker threads use this after the main thread has migrated the schema once at startup,
+/// avoiding concurrent `schema_migrations` DDL races.
++ fn connect_database(path: String, options: ?sqlite.OpenOptions (null)) sql.Db !sql.Error {
+    let opts = options ?? default_sqlite_options()
+    let con = sqlite.open(path, opts) ! throw .connect("Cannot open " + path + ": " + E.message, "", "")
+    return sqlite.database(con)
+}
+
+/// Opens the database and, when `auto_migrate` is true (the default), makes sure it has the
+/// tables this program needs.
 ///
 /// The migrations are embedded, so the program carries its own schema and needs no files where
 /// it runs.
-+ fn open_database(path: String) sql.Db !sql.Error {
-    let con = sqlite.open(path) ! throw .connect("Cannot open " + path + ": " + E.message, "", "")
-    let db = sqlite.database(con)
-    migrate(db) !>
++ fn open_database(
+    path: String,
+    auto_migrate: bool (true),
+    options: ?sqlite.OpenOptions (null)
+) sql.Db !sql.Error {
+    let db = connect_database(path, options) !>
+    if auto_migrate {
+        migrate(db) ! {
+            db.close()
+            throw E
+        }
+    }
     return db
 }
 

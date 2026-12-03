@@ -1,66 +1,286 @@
 use redis
+use valk.time
+
+/// Default TCP connect / handshake timeout for Redis connections, in milliseconds.
++ value CACHE_DEFAULT_CONNECT_TIMEOUT_MS (2000)
+/// Default socket read and write timeout for Redis commands, in milliseconds.
++ value CACHE_DEFAULT_IO_TIMEOUT_MS (1000)
+
+value CACHE_INITIAL_BACKOFF_MS (1000)
+value CACHE_MAX_BACKOFF_MS (30_000)
+
+// Atomic fixed-window counter: increments KEYS[1] and guarantees a TTL of ARGV[1] seconds.
+// If a previous key somehow exists without a TTL (TTL < 0), it self-heals by setting EXPIRE.
+value RATE_LIMIT_LUA ("local c = redis.call('INCR', KEYS[1]) if c == 1 or redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end return c")
 
 /// A place to keep answers that are asked for again and again.
 ///
 /// Redis is optional here: a program that is given no redis keeps working, it just asks the
 /// database every time. That is what `enabled` is for.
+///
+/// Connections use bounded connect/read/write timeouts so a stalled Redis never hangs worker
+/// threads, and a dropped connection closes cleanly and reconnects with exponential backoff.
 + class Cache {
     con: ?redis.Connection (null)
-    /// Whether there is a redis behind this.
+    config: ?redis.Config (null)
+    rate_limit_sha: String ("")
+    next_reconnect_ms: uint (0)
+    backoff_ms: uint (CACHE_INITIAL_BACKOFF_MS)
+    /// Whether there is a live redis connection behind this cache.
     ~ enabled: bool (false)
 
-    /// Opens a cache. `address` is `host:port`, or "" for a cache that does nothing.
-    + static fn open(address: String) Cache {
-        if address.length == 0 : return Cache {}
-        let host = address
-        let port: u32 = 6379
-        let colon = address.index_of_byte(':') !? 0
-        if colon > 0 {
-            host = address.range(0, colon)
-            port = (address.range(colon + 1, address.length - colon - 1).to_uint() !? 6379).to(u32)
+    /// Parses a Redis address (`host:port`, `[::1]:6379`, `/path/to/redis.sock`, or a
+    /// `redis://`, `rediss://`, `unix://` URL) into a `redis.Config` with safe default timeouts.
+    + static fn parse_config(
+        address: String,
+        timeout_ms: uint (CACHE_DEFAULT_CONNECT_TIMEOUT_MS),
+        io_timeout_ms: uint (CACHE_DEFAULT_IO_TIMEOUT_MS)
+    ) redis.Config !redis.Error {
+        let trimmed = address.trim()
+        if trimmed.length == 0 : throw .connect("Redis address is empty")
+
+        let cfg: redis.Config = trimmed.contains("://")
+            ? (redis.config_from_url(trimmed, timeout_ms) !>)
+            : (trimmed.starts_with("/")
+                ? redis.Config { unix_socket: trimmed, timeout_ms: timeout_ms }
+                : (redis.config_from_url("redis://" + trimmed, timeout_ms) !>))
+
+        if cfg.read_timeout_ms == 0 : cfg.read_timeout_ms = io_timeout_ms
+        if cfg.write_timeout_ms == 0 : cfg.write_timeout_ms = io_timeout_ms
+        return cfg
+    }
+
+    /// Opens a cache. `address` may be `host:port`, `[ipv6]:port`, a Unix socket path, a
+    /// `redis://` / `rediss://` / `unix://` URL, or `""` for a cache that does nothing.
+    ///
+    /// A cache that cannot be reached at startup stays disabled (`enabled == false`) and retries
+    /// lazily with exponential backoff once the server comes back.
+    + static fn open(
+        address: String,
+        timeout_ms: uint (CACHE_DEFAULT_CONNECT_TIMEOUT_MS),
+        io_timeout_ms: uint (CACHE_DEFAULT_IO_TIMEOUT_MS)
+    ) Cache {
+        let trimmed = address.trim()
+        if trimmed.length == 0 : return Cache {}
+
+        let cfg = Cache.parse_config(trimmed, timeout_ms, io_timeout_ms) ! return Cache {}
+        let cache = Cache { config: cfg }
+        cache.try_connect()
+        return cache
+    }
+
+    /// Returns whether the cache is configured with a Redis address.
+    + get configured: bool {
+        return isset(this.config)
+    }
+
+    /// Checks whether the backing Redis connection is alive, reconnecting if the backoff window
+    /// has elapsed, and updates `enabled` accordingly.
+    + fn ping() bool {
+        let con = this.ensure_connection()
+        if !isset(con) : return false
+        if !con.ping() || con.closed || con.tainted {
+            this.mark_disconnected()
+            return false
         }
-        // A cache that cannot be reached is not a reason to refuse to start
-        let con = redis.connect(host, port) ! return Cache {}
-        return Cache { con: con, enabled: true }
+        return true
     }
 
     /// Returns what was kept under `key`, or null.
     + fn get(key: String) ?String {
-        let con = this.con
+        let con = this.ensure_connection()
         if !isset(con) : return null
-        return con.get(key) !? null
+        let val = con.get(key) ! {
+            this.handle_error(con)
+            return null
+        }
+        return val
+    }
+
+    /// High-performance buffer-reusing `GET`: appends the cached bytes for `key` directly into
+    /// `out` without allocating an intermediate `String` or `redis.Value`. Returns `true` on a
+    /// cache hit and `false` on a miss or when the cache is unavailable.
+    + fn get_into(key: local &[u8], out: ByteBuffer) bool {
+        let con = this.ensure_connection()
+        if !isset(con) : return false
+        let hit = con.get_into(key, out) ! {
+            this.handle_error(con)
+            return false
+        }
+        return hit
     }
 
     /// Keeps `value` under `key` for `seconds`.
     + fn set(key: String, value: String, seconds: uint (60)) {
-        let con = this.con
+        let con = this.ensure_connection()
         if !isset(con) : return
-        con.set(key, value, seconds) _
+        con.set(key, value, seconds) ! {
+            this.handle_error(con)
+        }
+    }
+
+    /// High-performance zero-copy `SET` taking byte slices directly.
+    + fn set_bytes(key: local &[u8], value: local &[u8], seconds: uint (60)) {
+        let con = this.ensure_connection()
+        if !isset(con) : return
+        con.set_bytes(key, value, seconds) ! {
+            this.handle_error(con)
+        }
+    }
+
+    /// Returns whether `key` exists in Redis, or `false` when the cache is unavailable.
+    + fn exists(key: String) bool {
+        let con = this.ensure_connection()
+        if !isset(con) : return false
+        let found = con.exists(key) ! {
+            this.handle_error(con)
+            return false
+        }
+        return found
+    }
+
+    /// Returns the remaining TTL in seconds for `key`, `-1` when it has no expiry, or `-2`
+    /// when the key does not exist or the cache is unavailable.
+    + fn ttl(key: String) int {
+        let con = this.ensure_connection()
+        if !isset(con) : return -2
+        let remaining = con.ttl(key) ! {
+            this.handle_error(con)
+            return -2
+        }
+        return remaining
     }
 
     /// Forgets `key`.
     + fn forget(key: String) {
-        let con = this.con
+        let con = this.ensure_connection()
         if !isset(con) : return
-        con.del(key) _
+        con.del(key) ! {
+            this.handle_error(con)
+        }
     }
 
-    /// Counts a request against `key` and returns whether it is over `limit` within `seconds`.
-    ///
-    /// This is the rate limit a login endpoint wants; without redis it never limits.
-    + fn over_limit(key: String, limit: uint, seconds: uint) bool {
-        let con = this.con
+    /// Returns the current counter value for `key` without incrementing it, or `0` when absent
+    /// or when the cache is unavailable.
+    + fn limit_count(key: String) uint {
+        let raw = this.get(key)
+        if !isset(raw) : return 0
+        return raw.to_uint() !? 0
+    }
+
+    /// Returns whether `key` has already reached or exceeded `limit` without incrementing it.
+    + fn is_over_limit(key: String, limit: uint) bool {
+        let con = this.ensure_connection()
         if !isset(con) : return false
-        let count = con.incr(key) !? 0
-        if count == 1 : con.expire(key, seconds) _
-        return count.to(uint) > limit
+        if limit == 0 : return true
+        return this.limit_count(key) >= limit
     }
 
-    /// Closes the connection, if there is one.
+    /// Atomically increments the counter for `key` with a guaranteed TTL of `seconds` and
+    /// returns whether the new count exceeds `limit`.
+    ///
+    /// Uses an atomic Lua script so `INCR` and `EXPIRE` can never split across a dropped
+    /// connection and permanently lock out a key. Without Redis, never limits.
+    + fn over_limit(key: String, limit: uint, seconds: uint) bool {
+        let con = this.ensure_connection()
+        if !isset(con) : return false
+        let ttl = seconds > 0 ? seconds : 1
+        let count = this.atomic_incr_expire(con, key, ttl) ! {
+            this.handle_error(con)
+            return false
+        }
+        return count > limit
+    }
+
+    /// Closes the connection, if there is one, and disables automatic reconnection.
     + fn close() {
         let con = this.con
         if isset(con) : con.close()
         this.con = null
+        this.config = null
+        this.rate_limit_sha = ""
         this.enabled = false
+        this.next_reconnect_ms = 0
+        this.backoff_ms = CACHE_INITIAL_BACKOFF_MS
+    }
+
+    fn ensure_connection() ?redis.Connection {
+        let con = this.con
+        if isset(con) {
+            if !con.closed && !con.tainted : return con
+            this.mark_disconnected()
+        }
+        if !isset(this.config) : return null
+        let now = time.mono_ms()
+        if now < this.next_reconnect_ms : return null
+        this.try_connect()
+        return this.con
+    }
+
+    fn try_connect() {
+        let cfg = this.config
+        if !isset(cfg) : return
+        let con = redis.connect_with(cfg) ! {
+            this.schedule_reconnect()
+            return
+        }
+        this.con = con
+        this.enabled = true
+        this.rate_limit_sha = ""
+        this.backoff_ms = CACHE_INITIAL_BACKOFF_MS
+        this.next_reconnect_ms = 0
+    }
+
+    fn handle_error(con: redis.Connection) {
+        if con.closed || con.tainted {
+            this.mark_disconnected()
+        }
+    }
+
+    fn mark_disconnected() {
+        let con = this.con
+        if isset(con) : con.close()
+        this.con = null
+        this.rate_limit_sha = ""
+        this.enabled = false
+        this.schedule_reconnect()
+    }
+
+    fn schedule_reconnect() {
+        let now = time.mono_ms()
+        this.next_reconnect_ms = now + this.backoff_ms
+        let next_backoff = this.backoff_ms * 2
+        this.backoff_ms = next_backoff > CACHE_MAX_BACKOFF_MS ? CACHE_MAX_BACKOFF_MS : next_backoff
+    }
+
+    fn atomic_incr_expire(con: redis.Connection, key: String, ttl_seconds: uint) uint !redis.Error {
+        let keys = Array[String]{ key }
+        let args = Array[String]{ ttl_seconds.to(String) }
+        if this.rate_limit_sha.length > 0 {
+            let reply = con.evalsha(this.rate_limit_sha, keys, args) ! {
+                // Reload the script on NOSCRIPT (e.g. after Redis restart or SCRIPT FLUSH)
+                if E is .server && E.message.contains("NOSCRIPT") {
+                    this.rate_limit_sha = ""
+                    return this.eval_and_cache_rate_limit(con, keys, args) !>
+                }
+                throw E
+            }
+            let n = reply.to_int()
+            return n > 0 ? n.to(uint) : 0
+        }
+        return this.eval_and_cache_rate_limit(con, keys, args) !>
+    }
+
+    fn eval_and_cache_rate_limit(con: redis.Connection, keys: Array[String], args: Array[String]) uint !redis.Error {
+        let sha = con.script_load(RATE_LIMIT_LUA) !? ""
+        if sha.length > 0 {
+            this.rate_limit_sha = sha
+            let reply = con.evalsha(sha, keys, args) !>
+            let n = reply.to_int()
+            return n > 0 ? n.to(uint) : 0
+        }
+        let reply = con.eval(RATE_LIMIT_LUA, keys, args) !>
+        let n = reply.to_int()
+        return n > 0 ? n.to(uint) : 0
     }
 }

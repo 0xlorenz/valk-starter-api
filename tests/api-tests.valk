@@ -1,57 +1,129 @@
 use api
+use valk.core
+use valk.crypto
+use valk.fs
 use valk.http
 use valk.json
-use valk.fs
 use valk.time
 
-value TEST_PORT (8431)
+value DEFAULT_TEST_PORT (8431)
+// The redis the tests use, started by `make cache` or already running
+value TEST_REDIS ("127.0.0.1:6399")
 
-fn base() String {
-    return "http://127.0.0.1:" + TEST_PORT
+fn test_port() u16 {
+    let raw = core.getenv("API_TEST_PORT") !? ""
+    let parsed = raw.trim().to_uint() !? 0
+    if parsed >= 1 && parsed <= 65535 : return parsed.to(u16)
+    return DEFAULT_TEST_PORT
 }
 
-fn post_json(path: String, body: String, token: String ("")) http.ClientResponse !http.HttpError {
-    let headers = http.Headers { "Content-Type" => "application/json" }
-    if token.length > 0 : headers.set("Authorization", "Bearer " + token)
-    return http.request("POST", base() + path, http.Options { body: body, headers: headers }) !>
+fn base(port: u16) String {
+    return "http://127.0.0.1:" + port
 }
 
-fn get_json(path: String, token: String ("")) http.ClientResponse !http.HttpError {
-    let headers = http.Headers {}
-    if token.length > 0 : headers.set("Authorization", "Bearer " + token)
-    return http.request("GET", base() + path, http.Options { headers: headers }) !>
-}
-
-synctest "The API answers over HTTP" {
-    let path = __DIR__ + "/tmp-api.db"
+fn cleanup_db(path: String) {
     fs.delete_file(path) _
     fs.delete_file(path + "-wal") _
     fs.delete_file(path + "-shm") _
+}
+
+fn http_json(method: String, port: u16, path: String, body: String (""), auth_header: String ("")) http.ClientResponse !http.HttpError {
+    let headers = http.Headers {}
+    if body.bytes > 0 : headers.set("Content-Type", "application/json")
+    if auth_header.bytes > 0 : headers.set("Authorization", auth_header)
+    return http.request(method, base(port) + path, http.Options { body: body, headers: headers }) !>
+}
+
+fn post_json(port: u16, path: String, body: String, token: String ("")) http.ClientResponse !http.HttpError {
+    let auth = token.bytes > 0 ? ("Bearer " + token) : ""
+    return http_json("POST", port, path, body, auth) !>
+}
+
+fn get_json(port: u16, path: String, token: String ("")) http.ClientResponse !http.HttpError {
+    let auth = token.bytes > 0 ? ("Bearer " + token) : ""
+    return http_json("GET", port, path, "", auth) !>
+}
+
+fn wait_for_health(port: u16, timeout_ms: uint (3000)) bool {
+    let deadline = time.mono_ms() + timeout_ms
+    while time.mono_ms() < deadline {
+        let res = http.request("GET", base(port) + "/health", http.Options { timeout_ms: 200 }) ! {
+            time.sleep_ms(20)
+            continue
+        }
+        if res.status == 200 : return true
+        time.sleep_ms(20)
+    }
+    return false
+}
+
+fn repeat_char(ch: String, count: uint) String {
+    let buf = ByteBuffer.new(count)
+    let i: uint = 0
+    while i < count {
+        buf.write(ch)
+        i++
+    }
+    return buf.into_string()
+}
+
+fn b64url(data: String) String {
+    let b64 = crypto.base64_encode(data)
+    let out = ByteBuffer.new(b64.bytes)
+    let i: uint = 0
+    while i < b64.bytes {
+        let ch = b64[i]
+        if ch == '+' : out.write_byte('-')
+        else if ch == '/' : out.write_byte('_')
+        else if ch != '=' : out.write_byte(ch)
+        i++
+    }
+    return out.into_string()
+}
+
+fn sign_test_jwt(payload_json: String, secret: String) String {
+    let header_b64 = b64url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+    let payload_b64 = b64url(payload_json)
+    let signing_input = header_b64 + "." + payload_b64
+    let mac = crypto.Hmac.new(crypto.HashAlgorithm.sha256, secret)
+    mac.update(signing_input)
+    let digest: [u8 x 32] = @undefined
+    let len = mac.finish(&digest)
+    let sig = (&digest[0 .. len]).to_string()
+    return signing_input + "." + b64url(sig)
+}
+
+synctest "The API answers over HTTP" {
+    let port = test_port()
+    let path = __DIR__ + "/tmp-api.db"
+    cleanup_db(path)
 
     // The cache is part of this run when there is a redis to reach
-    let probe = api.Cache.open(TEST_REDIS)
+    let probe = api.Cache.open(TEST_REDIS, 500, 500)
     let has_redis = probe.enabled
     probe.close()
 
+    let secret = "a-secret-for-the-tests"
     let config = api.Config {
         database: path
         host: "127.0.0.1"
-        port: TEST_PORT
-        secret: "a-secret-for-the-tests"
+        port: port
+        secret: secret
         session_seconds: 60
         redis: has_redis ? TEST_REDIS : ""
     }
     // The server runs beside the test, on its own coroutine
-    let running = co api.serve(config)
-    time.sleep_ms(300)
+    let running = co api.serve(config, false)
+    assert(wait_for_health(port, 3000))
 
     // An account, made over the API
-    let created = post_json("/users", "{\"email\":\"ada@example.com\",\"password\":\"a-good-password\"}") ! {
+    let created = post_json(port, "/users", "{\"email\":\"  Ada@Example.com  \",\"password\":\"a-good-password\"}") ! {
         println("could not reach the server")
         assert(false)
         return
     }
     assert(created.status == 201)
+    assert((created.headers.get("cache-control") !? "") == "no-store")
     assert(!created.body.contains("password_hash"))
     let user = json.decode(created.body) ! { assert(false) return }
     let id = user["id"].string
@@ -59,75 +131,127 @@ synctest "The API answers over HTTP" {
     assert(user["email"].string == "ada@example.com")
 
     // The same email twice is refused, and says why
-    let again = post_json("/users", "{\"email\":\"ada@example.com\",\"password\":\"a-good-password\"}") ! { assert(false) return }
+    let again = post_json(port, "/users", "{\"email\":\"ada@example.com\",\"password\":\"a-good-password\"}") ! { assert(false) return }
     assert(again.status == 409)
     assert((json.decode(again.body) !? json.new_null())["error"].string == "taken")
 
     // A password that is too short is refused before anything is written
-    let weak = post_json("/users", "{\"email\":\"bob@example.com\",\"password\":\"short\"}") ! { assert(false) return }
+    let weak = post_json(port, "/users", "{\"email\":\"bob@example.com\",\"password\":\"short\"}") ! { assert(false) return }
     assert(weak.status == 400)
 
+    // A password exceeding MAX_PASSWORD_BYTES is refused before Argon2id hashing
+    let huge_pw = repeat_char("a", api.MAX_PASSWORD_BYTES + 1)
+    let too_long_pw = post_json(port, "/users", "{\"email\":\"bob@example.com\",\"password\":\"" + huge_pw + "\"}") ! { assert(false) return }
+    assert(too_long_pw.status == 400)
+
     // Invalid JSON is refused cleanly
-    let bad_json = post_json("/users", "not-json") ! { assert(false) return }
+    let bad_json = post_json(port, "/users", "not-json") ! { assert(false) return }
     assert(bad_json.status == 400)
     assert((json.decode(bad_json.body) !? json.new_null())["error"].string == "invalid")
 
-    // Logging in gives a token
-    let denied = post_json("/login", "{\"email\":\"ada@example.com\",\"password\":\"not-the-password\"}") ! { assert(false) return }
-    assert(denied.status == 401)
+    // Logging in gives a token (and identical 401 responses for wrong password vs unknown email)
+    let denied_pw = post_json(port, "/login", "{\"email\":\"ada@example.com\",\"password\":\"not-the-password\"}") ! { assert(false) return }
+    assert(denied_pw.status == 401)
+    assert((denied_pw.headers.get("cache-control") !? "") == "no-store")
+    let denied_unknown = post_json(port, "/login", "{\"email\":\"nobody@example.com\",\"password\":\"not-the-password\"}") ! { assert(false) return }
+    assert(denied_unknown.status == 401)
+    assert(denied_pw.body == denied_unknown.body)
 
-    let signed_in = post_json("/login", "{\"email\":\"ada@example.com\",\"password\":\"a-good-password\"}") ! { assert(false) return }
+    let signed_in = post_json(port, "/login", "{\"email\":\"ADA@example.com\",\"password\":\"a-good-password\"}") ! { assert(false) return }
     assert(signed_in.status == 200)
+    assert((signed_in.headers.get("cache-control") !? "") == "no-store")
     let token = (json.decode(signed_in.body) !? json.new_null())["token"].string
     assert(token.split(".").length == 3)
 
-    // Which the API reads back
-    let me = get_json("/me", token) ! { assert(false) return }
+    // Which the API reads back, including case-insensitive Bearer scheme (RFC 9110)
+    let me = get_json(port, "/me", token) ! { assert(false) return }
     assert(me.status == 200)
+    assert((me.headers.get("cache-control") !? "") == "no-store")
     assert(!me.body.contains("password_hash"))
     let who = json.decode(me.body) ! { assert(false) return }
     assert(who["id"].string == id)
     assert(who["email"].string == "ada@example.com")
 
-    // No token, and a token nobody signed
-    assert((get_json("/me") ! { assert(false) return }).status == 401)
+    let me_lower = http_json("GET", port, "/me", "", "bearer " + token) ! { assert(false) return }
+    assert(me_lower.status == 200)
+    let me_upper = http_json("GET", port, "/me", "", "BEARER   " + token) ! { assert(false) return }
+    assert(me_upper.status == 200)
+
+    // No token, forged token, expired token, token without exp, and token without sub
+    assert((get_json(port, "/me") ! { assert(false) return }).status == 401)
     let forged = token.range(0, token.length - 4) + "AAAA"
-    assert((get_json("/me", forged) ! { assert(false) return }).status == 401)
+    assert((get_json(port, "/me", forged) ! { assert(false) return }).status == 401)
+
+    let now = time.unix_ms() / 1000
+    let expired_tok = sign_test_jwt("{\"sub\":\"" + id + "\",\"exp\":" + (now - 10) + "}", secret)
+    let exp_res = get_json(port, "/me", expired_tok) ! { assert(false) return }
+    assert(exp_res.status == 401)
+    assert((json.decode(exp_res.body) !? json.new_null())["error"].string == "expired")
+
+    let no_exp_tok = sign_test_jwt("{\"sub\":\"" + id + "\"}", secret)
+    assert((get_json(port, "/me", no_exp_tok) ! { assert(false) return }).status == 401)
+
+    let empty_sub_tok = sign_test_jwt("{\"sub\":\"\",\"exp\":" + (now + 60) + "}", secret)
+    assert((get_json(port, "/me", empty_sub_tok) ! { assert(false) return }).status == 401)
+
+    // PATCH /me updates email & password and invalidates the cache immediately
+    let bad_patch = http_json("PATCH", port, "/me", "{}", "Bearer " + token) ! { assert(false) return }
+    assert(bad_patch.status == 400)
+    let wrong_cur = http_json("PATCH", port, "/me", "{\"password\":\"new-strong-password\",\"current_password\":\"wrong-password\"}", "Bearer " + token) ! { assert(false) return }
+    assert(wrong_cur.status == 401)
+
+    let patched = http_json("PATCH", port, "/me", "{\"email\":\"ada.lovelace@example.com\",\"password\":\"new-strong-password\",\"current_password\":\"a-good-password\"}", "Bearer " + token) ! { assert(false) return }
+    assert(patched.status == 200)
+    assert((json.decode(patched.body) !? json.new_null())["email"].string == "ada.lovelace@example.com")
+
+    // GET /me immediately reflects the updated email (cache was invalidated)
+    let me_after_patch = get_json(port, "/me", token) ! { assert(false) return }
+    assert(me_after_patch.status == 200)
+    assert((json.decode(me_after_patch.body) !? json.new_null())["email"].string == "ada.lovelace@example.com")
+
+    // POST /logout revokes the token immediately
+    let logged_out = post_json(port, "/logout", "", token) ! { assert(false) return }
+    assert(logged_out.status == 204)
+    let after_logout = get_json(port, "/me", token) ! { assert(false) return }
+    assert(after_logout.status == 401)
+    assert((json.decode(after_logout.body) !? json.new_null())["error"].string == "revoked")
+
+    // Login again with the updated email & password
+    let relogin = post_json(port, "/login", "{\"email\":\"ada.lovelace@example.com\",\"password\":\"new-strong-password\"}") ! { assert(false) return }
+    assert(relogin.status == 200)
+    let token2 = (json.decode(relogin.body) !? json.new_null())["token"].string
 
     // Health says what it knows
-    let health = get_json("/health") ! { assert(false) return }
+    let health = get_json(port, "/health") ! { assert(false) return }
     assert(health.status == 200)
     let state = json.decode(health.body) ! { assert(false) return }
     assert(state["status"].string == "ok")
     assert(state["users"].int == 1)
+    assert(state["cache"].bool == has_redis)
 
     // Wrong method on an existing route returns 405 with Allow header
-    let wrong_method = post_json("/health", "{}") ! { assert(false) return }
+    let wrong_method = post_json(port, "/health", "{}") ! { assert(false) return }
     assert(wrong_method.status == 405)
     assert((json.decode(wrong_method.body) !? json.new_null())["error"].string == "method_not_allowed")
     assert((wrong_method.headers.get("allow") !? "") == "GET")
 
     // Anything else is a 404 with a message rather than a stack trace
-    let missing = get_json("/nothing-here") ! { assert(false) return }
+    let missing = get_json(port, "/nothing-here") ! { assert(false) return }
     assert(missing.status == 404)
     assert((json.decode(missing.body) !? json.new_null())["error"].string == "not_found")
 
     // Prometheus metrics are served by the middleware and count earlier requests
-    let m = get_json("/metrics") ! { assert(false) return }
+    let m = get_json(port, "/metrics") ! { assert(false) return }
     assert(m.status == 200)
     assert(m.body.contains("http_requests_total"))
     assert(m.body.contains("http_request_duration_seconds"))
     assert(m.body.contains("http_requests_total{method=\"POST\",status=\"201\"} 1"))
     assert(m.body.contains("http_requests_total{method=\"GET\",status=\"404\"} 1"))
 
-    // Health says whether the cache is there, which is what the program itself believes
-    let state_again = json.decode((get_json("/health") ! { assert(false) return }).body) ! { assert(false) return }
-    assert(state_again["cache"].bool == has_redis)
-
     if has_redis {
         // Reading the same account twice: the second answer comes from the cache and is the same
-        let first = get_json("/me", token) ! { assert(false) return }
-        let second = get_json("/me", token) ! { assert(false) return }
+        let first = get_json(port, "/me", token2) ! { assert(false) return }
+        let second = get_json(port, "/me", token2) ! { assert(false) return }
         assert(first.status == 200)
         assert(second.body == first.body)
 
@@ -135,85 +259,389 @@ synctest "The API answers over HTTP" {
         // A cache outlives a test run, so this uses an email of its own every time.
         let limited = "limit-" + time.unix_ms() + "@example.com"
         let account = "{\"email\":\"" + limited + "\",\"password\":\"a-good-password\"}"
-        post_json("/users", account) ! { assert(false) return }
+        post_json(port, "/users", account) ! { assert(false) return }
         let statuses: Array[uint] = .{}
         let attempt: uint = 0
         while attempt++ < 6 {
-            let answer = post_json("/login", "{\"email\":\"" + limited + "\",\"password\":\"wrong-password\"}") ! {
+            let answer = post_json(port, "/login", "{\"email\":\"" + limited + "\",\"password\":\"wrong-password\"}") ! {
                 assert(false)
                 return
             }
             statuses.append(answer.status.to(uint))
         }
         assert((statuses.get(0) !? 0) == 401)
+        assert((statuses.get(4) !? 0) == 401)
         assert((statuses.get(5) !? 0) == 429)
+
+        // Successful login resets the failed-attempt counter for that email
+        let reset_email = "reset-" + time.unix_ms() + "@example.com"
+        post_json(port, "/users", "{\"email\":\"" + reset_email + "\",\"password\":\"a-good-password\"}") ! { assert(false) return }
+        let i: uint = 0
+        while i++ < 3 {
+            let fail = post_json(port, "/login", "{\"email\":\"" + reset_email + "\",\"password\":\"wrong-password\"}") ! { assert(false) return }
+            assert(fail.status == 401)
+        }
+        let ok = post_json(port, "/login", "{\"email\":\"" + reset_email + "\",\"password\":\"a-good-password\"}") ! { assert(false) return }
+        assert(ok.status == 200)
+        // After reset, 3 more wrong attempts are still under the limit of 5
+        let j: uint = 0
+        while j++ < 3 {
+            let fail = post_json(port, "/login", "{\"email\":\"" + reset_email + "\",\"password\":\"wrong-password\"}") ! { assert(false) return }
+            assert(fail.status == 401)
+        }
     } else {
         println("(no redis at " + TEST_REDIS + ", so the cache and the rate limit were not checked)")
     }
 
+    // DELETE /me removes the account and revokes its token
+    let deleted = http_json("DELETE", port, "/me", "", "Bearer " + token2) ! { assert(false) return }
+    assert(deleted.status == 204)
+    let after_delete = get_json(port, "/me", token2) ! { assert(false) return }
+    assert(after_delete.status == 401)
+
     api.stop()
     await running ! {}
-    fs.delete_file(path) _
-    fs.delete_file(path + "-wal") _
-    fs.delete_file(path + "-shm") _
+    cleanup_db(path)
 }
 
-// The redis the tests use, started by `make cache` or already running
-value TEST_REDIS ("127.0.0.1:6399")
+synctest "serve rejects invalid config at startup instead of panicking" {
+    let empty_secret = api.Config {
+        database: __DIR__ + "/tmp-invalid.db"
+        host: "127.0.0.1"
+        port: 8439
+        secret: ""
+        session_seconds: 60
+    }
+    let failed_secret = false
+    api.serve(empty_secret, false) ! { failed_secret = true }
+    assert(failed_secret)
 
-test "A cache that has no redis to reach" {
-    // The program must run without one, so this is what it does instead
+    let zero_session = api.Config {
+        database: __DIR__ + "/tmp-invalid.db"
+        host: "127.0.0.1"
+        port: 8439
+        secret: "valid-secret"
+        session_seconds: 0
+    }
+    let failed_session = false
+    api.serve(zero_session, false) ! { failed_session = true }
+    assert(failed_session)
+
+    let zero_port = api.Config {
+        database: __DIR__ + "/tmp-invalid.db"
+        host: "127.0.0.1"
+        port: 0
+        secret: "valid-secret"
+        session_seconds: 60
+    }
+    let failed_port = false
+    api.serve(zero_port, false) ! { failed_port = true }
+    assert(failed_port)
+}
+
+test "Composable Api handle isolates instances, enforces limits, and maps DB errors to 503" {
+    let path1 = __DIR__ + "/tmp-inst-1.db"
+    let path2 = __DIR__ + "/tmp-inst-2.db"
+    cleanup_db(path1)
+    cleanup_db(path2)
+
+    let cfg1 = api.Config { database: path1, secret: "secret-one", session_seconds: 120 }
+    let cfg2 = api.Config { database: path2, secret: "secret-two", session_seconds: 120 }
+
+    let app1 = api.Api.new(cfg1) ! { assert(false) return }
+    let app2 = api.Api.new(cfg2) ! { assert(false) return }
+
+    // Register on app1 only
+    let r1 = app1.dispatch("POST", "/users", "{\"email\":\"alice@example.com\",\"password\":\"strong-password\"}")
+    assert(r1.status == 201)
+    let h1 = json.decode(app1.dispatch("GET", "/health").body) ! { assert(false) return }
+    let h2 = json.decode(app2.dispatch("GET", "/health").body) ! { assert(false) return }
+    assert(h1["users"].int == 1)
+    assert(h2["users"].int == 0)
+
+    // Oversized body returns 413 Payload Too Large
+    let big_body = repeat_char("x", api.MAX_REQUEST_BODY_BYTES + 1)
+    let too_big = app1.dispatch("POST", "/users", big_body)
+    assert(too_big.status == 413)
+    assert((json.decode(too_big.body) !? json.new_null())["error"].string == "too_large")
+
+    // Token for a deleted / nonexistent account returns 401 denied
+    let ghost_exp = (time.unix_ms() / 1000) + 60
+    let ghost_tok = sign_test_jwt("{\"sub\":\"00000000-0000-7000-8000-000000000000\",\"exp\":" + ghost_exp + "}", cfg1.secret)
+    let ghost_res = app1.dispatch("GET", "/me", "", http.Headers { "Authorization" => "Bearer " + ghost_tok })
+    assert(ghost_res.status == 401)
+    assert((json.decode(ghost_res.body) !? json.new_null())["error"].string == "denied")
+
+    // Login, logout revocation, and profile update all work directly in-process
+    let login_res = app1.dispatch("POST", "/login", "{\"email\":\"alice@example.com\",\"password\":\"strong-password\"}")
+    assert(login_res.status == 200)
+    let tok = (json.decode(login_res.body) !? json.new_null())["token"].string
+
+    let logout_res = app1.dispatch("POST", "/logout", "", http.Headers { "Authorization" => "bearer " + tok })
+    assert(logout_res.status == 204)
+    let revoked_res = app1.dispatch("GET", "/me", "", http.Headers { "Authorization" => "Bearer " + tok })
+    assert(revoked_res.status == 401)
+    assert((json.decode(revoked_res.body) !? json.new_null())["error"].string == "revoked")
+
+    // Closing the DB behind Api.with_handles must yield 503 everywhere without leaking DB paths
+    let path3 = __DIR__ + "/tmp-inst-closed.db"
+    cleanup_db(path3)
+    let db3 = api.open_database(path3) ! { assert(false) return }
+    let cache3 = api.Cache.open("")
+    let cfg3 = api.Config { database: path3, secret: "secret-three", session_seconds: 60 }
+    let app3 = api.Api.with_handles(cfg3, db3, cache3, false) ! { assert(false) return }
+    let valid_login = app3.dispatch("POST", "/users", "{\"email\":\"carol@example.com\",\"password\":\"strong-password\"}")
+    assert(valid_login.status == 201)
+    let tok3 = (json.decode(app3.dispatch("POST", "/login", "{\"email\":\"carol@example.com\",\"password\":\"strong-password\"}").body) !? json.new_null())["token"].string
+    db3.close()
+
+    let health_err = app3.dispatch("GET", "/health")
+    assert(health_err.status == 503)
+    assert((json.decode(health_err.body) !? json.new_null())["status"].string == "error")
+
+    let reg_err = app3.dispatch("POST", "/users", "{\"email\":\"dave@example.com\",\"password\":\"strong-password\"}")
+    assert(reg_err.status == 503)
+    assert(!reg_err.body.contains(path3))
+
+    let login_err = app3.dispatch("POST", "/login", "{\"email\":\"carol@example.com\",\"password\":\"strong-password\"}")
+    assert(login_err.status == 503)
+    assert(!login_err.body.contains(path3))
+
+    let me_err = app3.dispatch("GET", "/me", "", http.Headers { "Authorization" => "Bearer " + tok3 })
+    assert(me_err.status == 503)
+    assert(!me_err.body.contains(path3))
+
+    app3.close()
+    cache3.close()
+    app1.close()
+    app2.close()
+    cleanup_db(path1)
+    cleanup_db(path2)
+    cleanup_db(path3)
+}
+
+test "Config validation rejects out-of-range CLI and environment bounds" {
+    let app = api.build_app()
+    assert(app.version == api.VERSION)
+
+    // Negative port, port 0, and port > 65535 are rejected
+    let bad_neg_port = false
+    let ctx1 = app.parse(Array[String]{ "api", "serve", "--secret", "s", "--port", "-1" }) ! { assert(false) return }
+    api.Config.from(ctx1) ! { bad_neg_port = true }
+    assert(bad_neg_port)
+
+    let bad_zero_port = false
+    let ctx2 = app.parse(Array[String]{ "api", "serve", "--secret", "s", "--port", "0" }) ! { assert(false) return }
+    api.Config.from(ctx2) ! { bad_zero_port = true }
+    assert(bad_zero_port)
+
+    let bad_big_port = false
+    let ctx3 = app.parse(Array[String]{ "api", "serve", "--secret", "s", "--port", "70000" }) ! { assert(false) return }
+    api.Config.from(ctx3) ! { bad_big_port = true }
+    assert(bad_big_port)
+
+    // Zero, negative, and excessively large session-seconds are rejected
+    let bad_zero_sess = false
+    let ctx4 = app.parse(Array[String]{ "api", "serve", "--secret", "s", "--session-seconds", "0" }) ! { assert(false) return }
+    api.Config.from(ctx4) ! { bad_zero_sess = true }
+    assert(bad_zero_sess)
+
+    let bad_neg_sess = false
+    let ctx5 = app.parse(Array[String]{ "api", "serve", "--secret", "s", "--session-seconds", "-5" }) ! { assert(false) return }
+    api.Config.from(ctx5) ! { bad_neg_sess = true }
+    assert(bad_neg_sess)
+
+    let bad_big_sess = false
+    let ctx6 = app.parse(Array[String]{ "api", "serve", "--secret", "s", "--session-seconds", "999999999" }) ! { assert(false) return }
+    api.Config.from(ctx6) ! { bad_big_sess = true }
+    assert(bad_big_sess)
+
+    // Environment variables are honored by serve_command options (not shadowed by defaults)
+    core.setenv("API_HOST", "0.0.0.0") _
+    core.setenv("API_PORT", "9091") _
+    core.setenv("API_SESSION_SECONDS", "1200") _
+    core.setenv("API_SECRET", "env-secret") _
+    core.setenv("API_DATABASE", "env.db") _
+    let env_ctx = app.parse(Array[String]{ "api", "serve" }) ! { assert(false) return }
+    let env_cfg = api.Config.from(env_ctx) ! { assert(false) return }
+    assert(env_cfg.host == "0.0.0.0")
+    assert(env_cfg.port == 9091)
+    assert(env_cfg.session_seconds == 1200)
+    assert(env_cfg.secret == "env-secret")
+    assert(env_cfg.database == "env.db")
+
+    // Out-of-range env values fall back safely in Config.from_environment()
+    core.setenv("API_PORT", "99999") _
+    core.setenv("API_SESSION_SECONDS", "0") _
+    let fallback_cfg = api.Config.from_environment()
+    assert(fallback_cfg.port == 8080)
+    assert(fallback_cfg.session_seconds == 3600)
+
+    // Clean up env overrides
+    core.setenv("API_HOST", "") _
+    core.setenv("API_PORT", "") _
+    core.setenv("API_SESSION_SECONDS", "") _
+    core.setenv("API_SECRET", "") _
+    core.setenv("API_DATABASE", "") _
+
+    // Unused --secret / --redis flags are NOT attached to migrate or user subcommands
+    let migrate_rejects_secret = false
+    app.parse(Array[String]{ "api", "migrate", "--secret", "x" }) ! { migrate_rejects_secret = true }
+    assert(migrate_rejects_secret)
+
+    let user_rejects_redis = false
+    app.parse(Array[String]{ "api", "user", "list", "--redis", "127.0.0.1:6379" }) ! { user_rejects_redis = true }
+    assert(user_rejects_redis)
+}
+
+test "Redis Cache URL/IPv6 parsing, timeouts, zero-copy helpers, and no-op fallback" {
+    // host:port parsing with default I/O timeouts
+    let c1 = api.Cache.parse_config("127.0.0.1:6379") ! { assert(false) return }
+    assert(c1.host == "127.0.0.1")
+    assert(c1.port == 6379)
+    assert(c1.read_timeout_ms == api.CACHE_DEFAULT_IO_TIMEOUT_MS)
+    assert(c1.write_timeout_ms == api.CACHE_DEFAULT_IO_TIMEOUT_MS)
+
+    // IPv6 bracketed host:port
+    let c2 = api.Cache.parse_config("[::1]:6380") ! { assert(false) return }
+    assert(c2.host == "::1")
+    assert(c2.port == 6380)
+
+    // Full redis:// URL with auth and db selection
+    let c3 = api.Cache.parse_config("redis://alice:secret@cache.internal:6381/3") ! { assert(false) return }
+    assert(c3.host == "cache.internal")
+    assert(c3.port == 6381)
+    assert(c3.username == "alice")
+    assert(c3.password == "secret")
+    assert(c3.db == 3)
+
+    // rediss:// TLS URL
+    let c4 = api.Cache.parse_config("rediss://secure.internal:6380") ! { assert(false) return }
+    assert(c4.host == "secure.internal")
+    assert(isset(c4.tls))
+
+    // Unix socket path and unix:// URL
+    let c5 = api.Cache.parse_config("/var/run/redis.sock") ! { assert(false) return }
+    assert(c5.unix_socket == "/var/run/redis.sock")
+    let c6 = api.Cache.parse_config("unix:///tmp/redis.sock") ! { assert(false) return }
+    assert(c6.unix_socket == "/tmp/redis.sock")
+
+    // Invalid addresses fail cleanly
+    let bad_scheme = false
+    api.Cache.parse_config("http://127.0.0.1:6379") ! { bad_scheme = true }
+    assert(bad_scheme)
+    let bad_port = false
+    api.Cache.parse_config("127.0.0.1:99999") ! { bad_port = true }
+    assert(bad_port)
+
+    // Disabled cache behaves as a safe no-op
     let cache = api.Cache.open("")
     assert(!cache.enabled)
+    assert(!cache.configured)
+    assert(!cache.ping())
     assert(!isset(cache.get("anything")))
+    let buf = ByteBuffer.new(64)
+    assert(!cache.get_into("anything", buf))
     cache.set("anything", "value", 60)
+    cache.set_bytes("anything", "value", 60)
     assert(!isset(cache.get("anything")))
+    assert(!cache.exists("anything"))
     assert(!cache.over_limit("anything", 1, 60))
+    assert(!cache.is_over_limit("anything", 1))
+    cache.forget("anything")
     cache.close()
 
-    // And an address nothing answers at is the same as none at all
-    let unreachable = api.Cache.open("127.0.0.1:6301")
+    // Unreachable address starts disabled and does not hang
+    let unreachable = api.Cache.open("127.0.0.1:6301", 200, 200)
     assert(!unreachable.enabled)
+    assert(unreachable.configured)
+    assert(!unreachable.ping())
     unreachable.close()
+
+    // Live Redis checks when available
+    let live = api.Cache.open(TEST_REDIS, 500, 500)
+    if live.enabled {
+        assert(live.ping())
+        let k = "starter:test:" + time.unix_ms()
+        live.set_bytes(k, "{\"ok\":true}", 30)
+        assert(live.exists(k))
+        buf.clear()
+        assert(live.get_into(k, buf))
+        assert(buf.to_string() == "{\"ok\":true}")
+        live.forget(k)
+        assert(!live.exists(k))
+
+        // Atomic Lua rate limiter sets a positive TTL on the key
+        let rl_key = "starter:rl:" + time.unix_ms()
+        assert(!live.over_limit(rl_key, 2, 45))
+        assert(!live.over_limit(rl_key, 2, 45))
+        assert(live.over_limit(rl_key, 2, 45))
+        let key_ttl = live.ttl(rl_key)
+        assert(key_ttl > 0 && key_ttl <= 45)
+        live.forget(rl_key)
+
+        live.close()
+        assert(!live.enabled)
+        assert(!live.ping())
+    }
 }
 
-test "Users are stored with UUIDv7 ids and Argon2id hashes" {
+test "Users are stored with UUIDv7 ids, bounded inputs, pagination, and lifecycle ops" {
     let path = __DIR__ + "/tmp-users.db"
-    fs.delete_file(path) _
-    fs.delete_file(path + "-wal") _
-    fs.delete_file(path + "-shm") _
+    cleanup_db(path)
 
     let db = api.open_database(path) ! { assert(false) return }
-    let first = api.create_user(db, "Ada@Example.com", "a-good-password") ! { assert(false) return }
+    let first = api.create_user(db, "  Ada@Example.com  ", "a-good-password") ! { assert(false) return }
     let second = api.create_user(db, "bob@example.com", "another-password") ! { assert(false) return }
+    let third = api.create_user(db, "charlie@example.com", "third-password") ! { assert(false) return }
 
     assert(first.id.version() == 7)
     assert(first.email == "ada@example.com")
     assert(!json.encode(first).contains("password_hash"))
 
-    let signed = api.sign_in(db, "ADA@example.com", "a-good-password") ! { assert(false) return }
+    // Non-migrating connect_database works cleanly against already-migrated DB
+    let worker_db = api.connect_database(path) ! { assert(false) return }
+    let signed = api.sign_in(worker_db, "  ADA@example.com ", "a-good-password") ! { assert(false) return }
     assert(signed.id == first.id)
 
-    let found = api.find_user(db, first.id.to_string()) ! { assert(false) return }
+    let found = api.find_user(worker_db, first.id.to_string()) ! { assert(false) return }
     assert(isset(found))
     if isset(found) : assert(found.id == first.id)
 
-    let listed = api.list_users(db, 10) ! { assert(false) return }
-    assert(listed.length == 2)
-    assert((api.count_users(db) !? 0) == 2)
-    assert(second.id.version() == 7)
+    let by_email = api.find_user_by_email(worker_db, "BOB@EXAMPLE.COM") ! { assert(false) return }
+    assert(isset(by_email))
+    if isset(by_email) : assert(by_email.id == second.id)
 
+    // Offset and cursor pagination
+    let page1 = api.list_users(worker_db, 2, 0) ! { assert(false) return }
+    let page2 = api.list_users(worker_db, 2, 2) ! { assert(false) return }
+    assert(page1.length == 2)
+    assert(page2.length == 1)
+    assert((api.count_users(worker_db) !? 0) == 3)
+
+    let cursor_page = api.list_users(worker_db, 10, 0, third.id.to_string()) ! { assert(false) return }
+    assert(cursor_page.length == 2)
+
+    // Update email and password
+    let updated = api.update_user(worker_db, first.id.to_string(), "ada2@example.com", "updated-password", "a-good-password") ! { assert(false) return }
+    assert(updated.email == "ada2@example.com")
+    let signed_new = api.sign_in(worker_db, "ada2@example.com", "updated-password") ! { assert(false) return }
+    assert(signed_new.id == first.id)
+
+    // Delete by id and by email
+    assert(api.delete_user(worker_db, second.id.to_string()) !? false)
+    assert(!(api.delete_user(worker_db, second.id.to_string()) !? true))
+    assert(api.delete_user_by_email(worker_db, "charlie@example.com") !? false)
+    assert((api.count_users(worker_db) !? 0) == 1)
+
+    worker_db.close()
     db.close()
-    fs.delete_file(path) _
-    fs.delete_file(path + "-wal") _
-    fs.delete_file(path + "-shm") _
+    cleanup_db(path)
 }
 
-test "UserError variants carry their kind and message" {
+test "UserError variants and input validation bounds" {
     let path = __DIR__ + "/tmp-user-errors.db"
-    fs.delete_file(path) _
-    fs.delete_file(path + "-wal") _
-    fs.delete_file(path + "-shm") _
+    cleanup_db(path)
 
     let db = api.open_database(path) ! { assert(false) return }
     api.create_user(db, "ada@example.com", "a-good-password") ! { assert(false) return }
@@ -224,17 +652,46 @@ test "UserError variants carry their kind and message" {
     }
     assert(saw_taken)
 
-    let saw_unknown = false
-    api.create_user(db, "not-an-email", "a-good-password") ! {
-        saw_unknown = E is .unknown && E.to_string() == E.message
+    // Email format and length checks
+    let invalid_emails = Array[String]{
+        ""
+        "not-an-email"
+        "@example.com"
+        "ada@"
+        "ada@localhost"
+        "ada@.example.com"
+        "ada@example.com."
+        "ada@exam..ple.com"
+        "a b@example.com"
+        "a@@example.com"
+        repeat_char("a", 250) + "@b.com"
     }
-    assert(saw_unknown)
+    each invalid_emails as bad_email {
+        let saw_unknown = false
+        api.create_user(db, bad_email, "a-good-password") ! {
+            saw_unknown = E is .unknown && E.to_string() == E.message
+        }
+        assert(saw_unknown)
+    }
 
-    let saw_password = false
+    let saw_short_pw = false
     api.create_user(db, "bob@example.com", "short") ! {
-        saw_password = E is .password && E.to_string() == E.message
+        saw_short_pw = E is .password && E.to_string() == E.message
     }
-    assert(saw_password)
+    assert(saw_short_pw)
+
+    let huge_pw = repeat_char("p", api.MAX_PASSWORD_BYTES + 1)
+    let saw_huge_create = false
+    api.create_user(db, "bob@example.com", huge_pw) ! {
+        saw_huge_create = E is .password
+    }
+    assert(saw_huge_create)
+
+    let saw_huge_signin = false
+    api.sign_in(db, "ada@example.com", huge_pw) ! {
+        saw_huge_signin = E is .password
+    }
+    assert(saw_huge_signin)
 
     let saw_wrong_pw = false
     api.sign_in(db, "ada@example.com", "wrong-password") ! {
@@ -249,7 +706,136 @@ test "UserError variants carry their kind and message" {
     assert(saw_missing)
 
     db.close()
-    fs.delete_file(path) _
-    fs.delete_file(path + "-wal") _
-    fs.delete_file(path + "-shm") _
+    cleanup_db(path)
+}
+
+test "Bearer token parsing follows RFC 9110" {
+    assert(api.parse_bearer_token("Bearer abc.def.ghi") == "abc.def.ghi")
+    assert(api.parse_bearer_token("bearer abc.def.ghi") == "abc.def.ghi")
+    assert(api.parse_bearer_token("BEARER   abc.def.ghi") == "abc.def.ghi")
+    assert(api.parse_bearer_token("  BeArEr\tabc  ") == "abc")
+    assert(api.parse_bearer_token("") == "")
+    assert(api.parse_bearer_token("Basic abc") == "")
+    assert(api.parse_bearer_token("Bearer") == "")
+    assert(api.parse_bearer_token("Bearer   ") == "")
+    assert(api.parse_bearer_token("Bearer a b") == "")
+}
+
+test "CLI subcommands manage migrations and users with bounds checks" {
+    let path = __DIR__ + "/tmp-cli.db"
+    cleanup_db(path)
+    let app = api.build_app()
+    let err_buf = ByteBuffer.new(256)
+    app.errors = err_buf
+
+    assert(app.run(Array[String]{ "api", "migrate", "--database", path }) == 0)
+    assert(app.run(Array[String]{ "api", "user", "create", "cli@example.com", "cli-good-password", "--database", path }) == 0)
+    assert(app.run(Array[String]{ "api", "user", "list", "--database", path, "--limit", "5", "--offset", "0" }) == 0)
+
+    // Invalid limit/offset bounds are rejected instead of wrapping to u64
+    err_buf.clear()
+    assert(app.run(Array[String]{ "api", "user", "list", "--database", path, "--limit", "-1" }) != 0)
+    assert(err_buf.to_string().contains("--limit must be between 1 and"))
+    assert(app.run(Array[String]{ "api", "user", "list", "--database", path, "--limit", "0" }) != 0)
+    assert(app.run(Array[String]{ "api", "user", "list", "--database", path, "--limit", "5000" }) != 0)
+    err_buf.clear()
+    assert(app.run(Array[String]{ "api", "user", "list", "--database", path, "--offset", "-1" }) != 0)
+    assert(err_buf.to_string().contains("--offset must be 0 or greater"))
+
+    // user delete removes existing account and returns non-zero when already gone
+    assert(app.run(Array[String]{ "api", "user", "delete", "cli@example.com", "--database", path }) == 0)
+    assert(app.run(Array[String]{ "api", "user", "delete", "cli@example.com", "--database", path }) != 0)
+
+    cleanup_db(path)
+}
+
+synctest "Concurrent startup traffic and clean restart with a fresh database" {
+    let port: u16 = test_port() + 1
+    let path_a = __DIR__ + "/tmp-restart-a.db"
+    let path_b = __DIR__ + "/tmp-restart-b.db"
+    cleanup_db(path_a)
+    cleanup_db(path_b)
+
+    let cfg_a = api.Config {
+        database: path_a
+        host: "127.0.0.1"
+        port: port
+        secret: "secret-run-a"
+        session_seconds: 60
+    }
+    let run_a = co api.serve(cfg_a, false)
+    assert(wait_for_health(port, 3000))
+
+    // Fan out concurrent requests right after startup (verifies no migration race on workers)
+    let c1 = co get_json(port, "/health")
+    let c2 = co get_json(port, "/health")
+    let c3 = co get_json(port, "/health")
+    let c4 = co get_json(port, "/health")
+    let r1 = await c1 ! { assert(false) return }
+    let r2 = await c2 ! { assert(false) return }
+    let r3 = await c3 ! { assert(false) return }
+    let r4 = await c4 ! { assert(false) return }
+    assert(r1.status == 200 && r2.status == 200 && r3.status == 200 && r4.status == 200)
+
+    let reg_a = post_json(port, "/users", "{\"email\":\"run-a@example.com\",\"password\":\"a-good-password\"}") ! { assert(false) return }
+    assert(reg_a.status == 201)
+
+    api.stop()
+    await run_a ! {}
+
+    // Restart with a completely fresh database and secret; worker threads must not reuse DB A
+    let cfg_b = api.Config {
+        database: path_b
+        host: "127.0.0.1"
+        port: port
+        secret: "secret-run-b"
+        session_seconds: 60
+    }
+    let run_b = co api.serve(cfg_b, false)
+    assert(wait_for_health(port, 3000))
+
+    let health_b = get_json(port, "/health") ! { assert(false) return }
+    assert(health_b.status == 200)
+    let state_b = json.decode(health_b.body) ! { assert(false) return }
+    assert(state_b["users"].int == 0)
+
+    api.stop()
+    await run_b ! {}
+    cleanup_db(path_a)
+    cleanup_db(path_b)
+}
+
+test "Per-IP login rate limiting protects across distinct emails when Redis is enabled" {
+    let probe = api.Cache.open(TEST_REDIS, 500, 500)
+    let has_redis = probe.enabled
+    probe.close()
+    if !has_redis : return
+
+    let path = __DIR__ + "/tmp-ip-limit.db"
+    cleanup_db(path)
+    let cfg = api.Config {
+        database: path
+        secret: "ip-limit-secret"
+        session_seconds: 60
+        redis: TEST_REDIS
+        login_rate_limit: 10
+        login_ip_rate_limit: 3
+        login_rate_window_seconds: 60
+    }
+    let app = api.Api.new(cfg) ! { assert(false) return }
+
+    let unique_ip = "198.51.100." + ((time.unix_ms() % 200) + 1)
+    let prefix = "ip-" + time.unix_ms()
+    let a1 = app.dispatch("POST", "/login", "{\"email\":\"" + prefix + "-1@example.com\",\"password\":\"wrong-password\"}", null, unique_ip)
+    let a2 = app.dispatch("POST", "/login", "{\"email\":\"" + prefix + "-2@example.com\",\"password\":\"wrong-password\"}", null, unique_ip)
+    let a3 = app.dispatch("POST", "/login", "{\"email\":\"" + prefix + "-3@example.com\",\"password\":\"wrong-password\"}", null, unique_ip)
+    let a4 = app.dispatch("POST", "/login", "{\"email\":\"" + prefix + "-4@example.com\",\"password\":\"wrong-password\"}", null, unique_ip)
+
+    assert(a1.status == 401)
+    assert(a2.status == 401)
+    assert(a3.status == 401)
+    assert(a4.status == 429)
+
+    app.close()
+    cleanup_db(path)
 }

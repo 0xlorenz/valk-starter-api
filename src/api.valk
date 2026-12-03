@@ -1,24 +1,71 @@
 use valk.http
 use valk.json
+use valk.time
+use valk.core
+use cli
 use sql
+use sqlite
 use jwt
+use uuid
 use metrics
 
-// The pieces a request needs. Every thread runs the global initializers for itself, so each
-// worker gets its own settings, its own router, its own database connection and its own cache —
-// which is what a connection and a cache ask for anyway: one per thread.
-global settings: Config (Config.from_environment())
-global router: http.Router[fn(sql.Db, http.Request)(http.Response)] (build_router())
-// The running server, so that a test or a signal can ask it to stop
+/// Maximum accepted JSON request body size in bytes (64 KiB).
++ value MAX_REQUEST_BODY_BYTES (65_536)
+
+value MAX_LOCAL_REVOKED_TOKENS (10_000)
+
+/// Thrown when constructing an `Api` instance fails.
++ union ApiError {
+    config(cli.Error) $auto
+    database(sql.Error) $auto
+    jwt(jwt.Error) $auto
+
+    + get message: String {
+        return match this : String {
+            .config(e) => e.message
+            .database(e) => e.message
+            .jwt(e) => e.message
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+}
+
+class SharedServerState {
+    has_config: bool (false)
+    generation: uint (0)
+    database: String ("app.db")
+    host: String ("127.0.0.1")
+    port: u16 (8080)
+    secret: String ("")
+    session_seconds: uint (3600)
+    redis: String ("")
+    login_rate_limit: uint (DEFAULT_LOGIN_RATE_LIMIT)
+    login_ip_rate_limit: uint (DEFAULT_LOGIN_IP_RATE_LIMIT)
+    login_rate_window_seconds: uint (DEFAULT_LOGIN_RATE_WINDOW_SECONDS)
+    revoked: Map[uint] (.{})
+}
+
+shared server_state: core.Lock[SharedServerState] (.new(SharedServerState {}) !!)
+
+// Thread-local server handle and lazily opened per-thread Api instance.
+// Opened on the first request a thread answers, never in a global initializer: a worker
+// thread runs global initializers outside any coroutine, where sockets cannot be opened.
 global running_server: ?http.Server (null)
-// Opened on the first request a thread answers, never in the initializer of the global: a
-// worker thread runs those outside any coroutine, and a socket cannot be opened there
-global database: ?sql.Db (null)
-global cache: ?Cache (null)
+global worker_api: ?Api (null)
+global worker_generation: uint (0)
 
 class Credentials {
     email: String ("")
     password: String ("")
+}
+
+class UpdateProfileRequest {
+    email: ?String (null)
+    password: ?String (null)
+    current_password: ?String (null)
 }
 
 class HealthResponse {
@@ -30,6 +77,9 @@ class HealthResponse {
 class TokenClaims {
     sub: String
     email: String
+    jti: String
+    iat: uint
+    exp: uint
 }
 
 class LoginResponse {
@@ -42,151 +92,573 @@ class ErrorResponse {
     message: String
 }
 
-fn build_router() http.Router[fn(sql.Db, http.Request)(http.Response)] {
-    let r = http.Router[fn(sql.Db, http.Request)(http.Response)].new()
-    r.add("GET", "/health", health)
-    r.add("POST", "/users", register)
-    r.add("POST", "/login", login)
-    r.add("GET", "/me", me)
+union AuthError {
+    no_token
+    expired
+    denied
+    revoked
+}
+
+fn auth_error_response(err: AuthError) http.Response {
+    return match err : http.Response {
+        .no_token => error_response(401, "no_token", "This needs an Authorization: Bearer header", no_store_headers())
+        .expired => error_response(401, "expired", "Your session has ended", no_store_headers())
+        .revoked => error_response(401, "revoked", "Your session has been revoked", no_store_headers())
+        .denied => error_response(401, "denied", "That token is not valid", no_store_headers())
+    }
+}
+
+struct RequestContext {
+    method: String
+    path: String
+    body: String
+    auth_header: String
+    peer_ip: String
+}
+
+/// An instantiable, self-contained API handler with no global or environment-variable state.
+///
+/// Owns (or borrows) its SQLite database handle, optional Redis cache, precomputed HMAC JWT
+/// signer/verifier, and reusable scratch buffer for high-throughput, low-allocation request
+/// handling. Use `Api.new(config)` for embedding, direct in-process testing, or benchmarking;
+/// use `serve(config)` for the ready-to-run multi-threaded HTTP server.
++ class Api {
+    config: Config
+    db: sql.Db
+    cache: Cache
+    owns_handles: bool
+    use_shared_revocation: bool
+    router: http.Router[fn(Api, RequestContext)(http.Response)]
+    signer: jwt.HmacSigner
+    verifier: jwt.HmacVerifier
+    scratch: ByteBuffer
+    revoked_local: Map[uint]
+
+    /// Creates a new `Api` instance from a validated `Config`, opening its database and
+    /// optional Redis cache.
+    + static fn new(
+        config: Config,
+        auto_migrate: bool (true),
+        db_options: ?sqlite.OpenOptions (null)
+    ) Api !ApiError {
+        config.validate("serve") !>
+        let db = open_database(config.database, auto_migrate, db_options) !>
+        let cache = Cache.open(config.redis)
+        return Api.create(config, db, cache, true, false) ! {
+            cache.close()
+            db.close()
+            throw E
+        }
+    }
+
+    /// Creates an `Api` instance backed by caller-provided `db` and `cache` handles.
+    ///
+    /// When `owns_handles` is `false` (the default), `close()` leaves the caller's handles open.
+    + static fn with_handles(
+        config: Config,
+        db: sql.Db,
+        cache: Cache,
+        owns_handles: bool (false)
+    ) Api !ApiError {
+        config.validate("serve") !>
+        return Api.create(config, db, cache, owns_handles, false) !>
+    }
+
+    static fn create(
+        config: Config,
+        db: sql.Db,
+        cache: Cache,
+        owns_handles: bool,
+        use_shared_revocation: bool
+    ) Api !ApiError {
+        let signer = jwt.HmacSigner.new(config.secret, jwt.Algorithm.hs256) !>
+        let verifier = jwt.HmacVerifier.new(config.secret, jwt.Options {
+            algorithm: jwt.Algorithm.hs256
+            require_expiry: true
+        }) !>
+        return Api {
+            config: config.clone()
+            db: db
+            cache: cache
+            owns_handles: owns_handles
+            use_shared_revocation: use_shared_revocation
+            router: build_api_router()
+            signer: signer
+            verifier: verifier
+            scratch: ByteBuffer.new(512)
+            revoked_local: Map[uint]{}
+        }
+    }
+
+    /// Handles an `http.Request` using this instance's database, cache, and JWT keys.
+    + fn handle(req: http.Request) http.Response {
+        let auth = req.header("Authorization") !? ""
+        let peer_ip = extract_peer_ip(req)
+        return this.handle_context(RequestContext {
+            method: req.method
+            path: req.path
+            body: req.body
+            auth_header: auth
+            peer_ip: peer_ip
+        })
+    }
+
+    /// Directly dispatches a synthetic request without a socket or `http.Server`, useful for
+    /// unit tests, embedding, and microbenchmarks.
+    + fn dispatch(
+        method: String,
+        path: String,
+        body: String (""),
+        headers: ?http.Headers (null),
+        peer_ip: String ("")
+    ) http.Response {
+        let auth = isset(headers) ? (headers.get("Authorization") !? "") : ""
+        return this.handle_context(RequestContext {
+            method: method
+            path: path
+            body: body
+            auth_header: auth
+            peer_ip: peer_ip
+        })
+    }
+
+    /// Releases the database and cache handles if this `Api` owns them.
+    + fn close() {
+        if this.owns_handles {
+            this.cache.close()
+            this.db.close()
+            this.owns_handles = false
+        }
+    }
+
+    fn handle_context(ctx: RequestContext) http.Response {
+        let route = this.router.find(ctx.method, ctx.path) ! {
+            let allowed = this.router.allowed_methods(ctx.path)
+            if allowed.length > 0 {
+                return error_response(405, "method_not_allowed", "Method " + ctx.method + " is not allowed for " + ctx.path, http.Headers { "Allow" => allowed.join(", ") })
+            }
+            return error_response(404, "not_found", "There is nothing at " + ctx.path)
+        }
+        if ctx.body.bytes > MAX_REQUEST_BODY_BYTES {
+            return error_response(413, "too_large", "Request body exceeds " + MAX_REQUEST_BODY_BYTES + " bytes")
+        }
+        return route.handler(this, ctx)
+    }
+
+    fn encode_json(data: $T) String {
+        this.scratch.clear()
+        json.encode_into(data, this.scratch) ! {}
+        let res = this.scratch.to_string()
+        if this.scratch.size > 65_536 : this.scratch.shrink_capacity(512)
+        return res
+    }
+
+    fn authenticate(ctx: RequestContext) jwt.Claims !AuthError {
+        let token = parse_bearer_token(ctx.auth_header)
+        if token.bytes == 0 : throw .no_token
+
+        let claims = this.verifier.decode(token) ! {
+            if E is .expired : throw .expired
+            throw .denied
+        }
+
+        if claims.subject.bytes == 0 : throw .denied
+
+        if claims.id.bytes > 0 && this.is_token_revoked(claims.id) : throw .revoked
+
+        return claims
+    }
+
+    fn revoke_token(jti: String, expires_at: uint) {
+        if jti.bytes == 0 : return
+        let now = time.unix_ms() / 1000
+        let ttl: uint = expires_at > now ? (expires_at - now) : 1
+        this.cache.set("revoked:" + jti, "1", ttl)
+        let expiry = expires_at > now ? expires_at : (now + 1)
+        if this.use_shared_revocation {
+            lock server_state as s {
+                prune_locked_revoked_map(s.revoked, now)
+                s.revoked.set(jti, expiry)
+            }
+        } else {
+            prune_revoked_map(this.revoked_local, now)
+            this.revoked_local.set(jti, expiry)
+        }
+    }
+
+    fn is_token_revoked(jti: String) bool {
+        let now = time.unix_ms() / 1000
+        if this.use_shared_revocation {
+            let found_shared = false
+            lock server_state as s {
+                let exp = s.revoked.get(jti) !? 0
+                if exp > now {
+                    found_shared = true
+                } else if exp > 0 {
+                    s.revoked.remove(jti)
+                }
+            }
+            if found_shared : return true
+        } else {
+            let exp = this.revoked_local.get(jti) !? 0
+            if exp > now : return true
+            if exp > 0 : this.revoked_local.remove(jti)
+        }
+        return this.cache.exists("revoked:" + jti)
+    }
+}
+
+fn build_api_router() http.Router[fn(Api, RequestContext)(http.Response)] {
+    let r = http.Router[fn(Api, RequestContext)(http.Response)].new()
+    r.add("GET", "/health", api_health)
+    r.add("POST", "/users", api_register)
+    r.add("POST", "/login", api_login)
+    r.add("POST", "/logout", api_logout)
+    r.add("GET", "/me", api_me)
+    r.add("PATCH", "/me", api_update_me)
+    r.add("DELETE", "/me", api_delete_me)
     return r
 }
 
-/// Serves the API until it is asked to stop.
+/// Serves the API until it is asked to stop (via `stop()` or `SIGINT`/`SIGTERM`).
 ///
-/// The settings are written to the environment first, so that the worker threads read the same
-/// ones when they start.
-+ fn serve(config: Config) !http.HttpError {
-    config.publish()
-    settings = config
+/// Validates `config`, runs pending database migrations once on the calling thread, shares
+/// settings safely with worker threads, and closes thread-local resources on shutdown.
++ fn serve(config: Config, stop_on_signal: bool (true)) !http.HttpError {
+    config.validate("serve") ! {
+        throw .invalid_request
+    }
+
+    // Migrate once before worker threads start, preventing concurrent schema_migrations races
+    let init_db = open_database(config.database, true) ! {
+        throw .net(.init)
+    }
+    init_db.close()
+
+    publish_server_config(config)
+    close_thread_resources()
+
     let server = http.Server.new(config.host, config.port, handle)
+    server.max_request_body_size = MAX_REQUEST_BODY_BYTES
+    server.stop_on_signal = stop_on_signal
+    server.stop_on_signal_timeout_ms = 5000
     server.add_middleware(metrics.middleware())
+
     running_server = server
+    defer {
+        running_server = null
+        close_thread_resources()
+    }
     server.start() !>
 }
 
-/// Asks a server started by `serve` on this thread to stop, and waits for it.
+/// Asks a server started by `serve` on this thread to stop, waits for it, and closes this
+/// thread's database and cache handles.
 + fn stop(timeout_ms: uint (2000)) {
     let server = running_server
-    if !isset(server) : return
-    server.shutdown(timeout_ms)
-    running_server = null
+    if isset(server) {
+        server.shutdown(timeout_ms)
+        running_server = null
+    }
+    close_thread_resources()
 }
 
-/// Answers one request.
+/// Closes any lazily opened database and cache handles held by the calling thread.
++ fn close_thread_resources() {
+    let existing = worker_api
+    if isset(existing) {
+        existing.close()
+        worker_api = null
+    }
+}
+
+/// Answers one request using the calling thread's lazily initialized `Api` handle.
 + fn handle(req: http.Request) http.Response {
-    let route = router.find(req.method, req.path) ! {
-        let allowed = router.allowed_methods(req.path)
-        if allowed.length > 0 {
-            return error_response(405, "method_not_allowed", "Method " + req.method + " is not allowed for " + req.path, http.Headers { "Allow" => allowed.join(", ") })
-        }
-        return error_response(404, "not_found", "There is nothing at " + req.path)
+    let inst = api_for_this_thread() ! {
+        return error_response(503, "database", "Service unavailable")
     }
-    let db = database_for_this_thread() ! {
-        return error_response(503, "database", "The database cannot be opened: " + E.message)
-    }
-    return route.handler(db, req)
+    return inst.handle(req)
 }
 
-// GET /health: is the program up, and how many accounts are there
-fn health(db: sql.Db, req: http.Request) http.Response {
-    let total = count_users(db) !? 0
-    return http.Response.json(json.encode(HealthResponse {
+// GET /health: verifies database and cache reachability
+fn api_health(app: Api, ctx: RequestContext) http.Response {
+    let cache_ok = app.cache.ping()
+    let total = count_users(app.db) ! {
+        return http.Response.json(app.encode_json(HealthResponse {
+            status: "error"
+            users: 0
+            cache: cache_ok
+        }), 503)
+    }
+    return http.Response.json(app.encode_json(HealthResponse {
         status: "ok"
         users: total
-        cache: cache_of_this_thread().enabled
+        cache: cache_ok
     }))
 }
 
-// POST /users: make an account
-fn register(db: sql.Db, req: http.Request) http.Response {
-    let body = json.decode_to[Credentials](req.body) ! {
-        return error_response(400, "invalid", "Request body must be a JSON object")
+// POST /users: create an account
+fn api_register(app: Api, ctx: RequestContext) http.Response {
+    let body = json.decode_to[Credentials](ctx.body) ! {
+        return error_response(400, "invalid", "Request body must be a JSON object", no_store_headers())
     }
 
-    let user = create_user(db, body.email, body.password) ! {
-        if E is .taken : return error_response(409, "taken", E.message)
-        return error_response(400, "invalid", E.message)
+    let user = create_user(app.db, body.email, body.password) ! {
+        if E is .taken : return error_response(409, "taken", E.message, no_store_headers())
+        if E is .database : return error_response(503, "database", "Database unavailable", no_store_headers())
+        return error_response(400, "invalid", E.message, no_store_headers())
     }
-    return http.Response.json(json.encode(user), 201)
+    return http.Response.json(app.encode_json(user), 201, no_store_headers())
 }
 
-// POST /login: swap an email and a password for a token
-fn login(db: sql.Db, req: http.Request) http.Response {
-    let body = json.decode_to[Credentials](req.body) ! {
-        return error_response(400, "invalid", "Request body must be a JSON object")
+// POST /login: exchange credentials for a signed JWT
+fn api_login(app: Api, ctx: RequestContext) http.Response {
+    let body = json.decode_to[Credentials](ctx.body) ! {
+        return error_response(400, "invalid", "Request body must be a JSON object", no_store_headers())
     }
 
-    // Five tries a minute per email, so a stolen password list is slow to test
-    if cache_of_this_thread().over_limit("login:" + body.email.lower(), 5, 60) {
-        return error_response(429, "too_many", "Too many attempts; wait a minute")
+    let email_key = "login:email:" + body.email.trim().lower()
+    let ip_key = ctx.peer_ip.bytes > 0 ? ("login:ip:" + ctx.peer_ip) : ""
+    let email_limit = app.config.login_rate_limit
+    let ip_limit = app.config.login_ip_rate_limit
+    let window = app.config.login_rate_window_seconds
+
+    // Refuse once failed attempts have reached the per-email or per-IP limit
+    if (email_limit > 0 && app.cache.is_over_limit(email_key, email_limit)) || (ip_limit > 0 && ip_key.bytes > 0 && app.cache.is_over_limit(ip_key, ip_limit)) {
+        return error_response(429, "too_many", "Too many attempts; wait a minute", no_store_headers())
     }
 
-    let user = sign_in(db, body.email, body.password) ! {
-        // The same answer whether the email or the password was wrong
-        return error_response(401, "denied", "That email and password do not match")
+    let user = sign_in(app.db, body.email, body.password) ! {
+        if E is .database {
+            return error_response(503, "database", "Database unavailable", no_store_headers())
+        }
+        // Record failed attempt against both email and IP windows
+        if email_limit > 0 : app.cache.over_limit(email_key, email_limit, window)
+        if ip_limit > 0 && ip_key.bytes > 0 : app.cache.over_limit(ip_key, ip_limit, window)
+        // Identical response whether the email or the password was wrong
+        return error_response(401, "denied", "That email and password do not match", no_store_headers())
     }
 
+    // Clear failed-attempt counter for this email on successful login
+    if email_limit > 0 : app.cache.forget(email_key)
+
+    let now = time.unix_ms() / 1000
     let claims = TokenClaims {
         sub: user.id.to_string()
         email: user.email
+        jti: uuid.v7().to_string()
+        iat: now
+        exp: now + app.config.session_seconds
     }
-    let token = jwt.encode(json.from(claims), settings.secret, jwt.Algorithm.hs256, settings.session_seconds)
+    let token = app.signer.encode_of(claims) ! {
+        return error_response(500, "internal", "Cannot issue session token", no_store_headers())
+    }
 
-    return http.Response.json(json.encode(LoginResponse {
+    return http.Response.json(app.encode_json(LoginResponse {
         token: token
-        expires_in: settings.session_seconds
-    }))
+        expires_in: app.config.session_seconds
+    }), 200, no_store_headers())
 }
 
-// GET /me: who the token says you are
-fn me(db: sql.Db, req: http.Request) http.Response {
-    let token = bearer_token(req)
-    if token.length == 0 : return error_response(401, "no_token", "This needs an Authorization: Bearer header")
+// POST /logout: revoke the caller's current JWT and clear cached profile
+fn api_logout(app: Api, ctx: RequestContext) http.Response {
+    let claims = app.authenticate(ctx) ! return auth_error_response(E)
+    app.revoke_token(claims.id, claims.expires_at)
+    app.cache.forget("user:" + claims.subject)
+    return http.Response.empty(204, no_store_headers())
+}
 
-    let claims = jwt.decode(token, settings.secret) ! {
-        if E is .expired : return error_response(401, "expired", "Your session has ended")
-        return error_response(401, "denied", "That token is not valid")
-    }
+// GET /me: return the authenticated user's profile (with buffer-reusing cache fast path)
+fn api_me(app: Api, ctx: RequestContext) http.Response {
+    let claims = app.authenticate(ctx) ! return auth_error_response(E)
 
-    // The account behind the token, kept in the cache for a moment
     let id = claims.subject
-    let cached = cache_of_this_thread().get("user:" + id)
-    if isset(cached) : return http.Response.json(cached)
-
-    let user = find_user(db, id) ! {
-        return error_response(503, "database", E.message)
+    let cache_key = "user:" + id
+    app.scratch.clear()
+    if app.cache.get_into(cache_key, app.scratch) {
+        return http.Response.json(app.scratch.to_string(), 200, no_store_headers())
     }
-    if !isset(user) : return error_response(401, "denied", "That account is gone")
 
-    let body = json.encode(user)
-    cache_of_this_thread().set("user:" + id, body, 30)
-    return http.Response.json(body)
+    let user = find_user(app.db, id) ! {
+        return error_response(503, "database", "Database unavailable", no_store_headers())
+    }
+    if !isset(user) : return error_response(401, "denied", "That account is gone", no_store_headers())
+
+    app.scratch.clear()
+    json.encode_into(user, app.scratch) ! {}
+    app.cache.set_bytes(cache_key, app.scratch, 30)
+    return http.Response.json(app.scratch.to_string(), 200, no_store_headers())
 }
 
-fn bearer_token(req: http.Request) String {
-    let value = req.headers().get("Authorization") !? ""
-    if !value.starts_with("Bearer ") : return ""
-    return value.range(7, value.length - 7)
+// PATCH /me: update email and/or password and invalidate cached profile
+fn api_update_me(app: Api, ctx: RequestContext) http.Response {
+    let claims = app.authenticate(ctx) ! return auth_error_response(E)
+
+    let body = json.decode_to[UpdateProfileRequest](ctx.body) ! {
+        return error_response(400, "invalid", "Request body must be a JSON object", no_store_headers())
+    }
+    if !isset(body.email) && !isset(body.password) {
+        return error_response(400, "invalid", "Provide email and/or password to update", no_store_headers())
+    }
+
+    let updated = update_user(app.db, claims.subject, body.email, body.password, body.current_password) ! {
+        if E is .taken : return error_response(409, "taken", E.message, no_store_headers())
+        if E is .database : return error_response(503, "database", "Database unavailable", no_store_headers())
+        if E is .unknown : return error_response(401, "denied", "That account is gone", no_store_headers())
+        if E is .password && E.message.contains("Current password") {
+            return error_response(401, "denied", E.message, no_store_headers())
+        }
+        return error_response(400, "invalid", E.message, no_store_headers())
+    }
+
+    app.cache.forget("user:" + claims.subject)
+    return http.Response.json(app.encode_json(updated), 200, no_store_headers())
+}
+
+// DELETE /me: delete the authenticated account, invalidate cache, and revoke the session token
+fn api_delete_me(app: Api, ctx: RequestContext) http.Response {
+    let claims = app.authenticate(ctx) ! return auth_error_response(E)
+
+    let deleted = delete_user(app.db, claims.subject) ! {
+        return error_response(503, "database", "Database unavailable", no_store_headers())
+    }
+    app.cache.forget("user:" + claims.subject)
+    app.revoke_token(claims.id, claims.expires_at)
+
+    if !deleted : return error_response(401, "denied", "That account is gone", no_store_headers())
+    return http.Response.empty(204, no_store_headers())
+}
+
+/// Parses an RFC 9110 `Authorization: Bearer <token>` header value (case-insensitive scheme).
++ fn parse_bearer_token(header_value: String) String {
+    let trimmed = header_value.trim()
+    if trimmed.bytes < 7 : return ""
+    if !trimmed.view(0, 6).equals_ignore_ascii_case("bearer") : return ""
+    if trimmed[6] != ' ' && trimmed[6] != '\t' : return ""
+    let i: uint = 6
+    while i < trimmed.bytes && (trimmed[i] == ' ' || trimmed[i] == '\t') : i++
+    if i >= trimmed.bytes : return ""
+    let token = trimmed.range(i, trimmed.bytes - i)
+    let j: uint = 0
+    while j < token.bytes {
+        let ch = token[j]
+        if ch <= 0x20 || ch == 0x7f : return ""
+        j++
+    }
+    return token
+}
+
+fn no_store_headers() http.Headers {
+    return http.Headers { "Cache-Control" => "no-store" }
+}
+
+fn extract_peer_ip(req: http.Request) String {
+    if req.peer_address.port == 0 && !req.peer_address.ipv6 {
+        let ip = req.peer_address.ip()
+        if ip == "0.0.0.0" : return ""
+        return ip
+    }
+    return req.peer_address.ip()
 }
 
 fn error_response(code: u16, kind: String, message: String, headers: ?http.Headers (null)) http.Response {
     return http.Response.json(json.encode(ErrorResponse { kind: kind, message: message }), code, headers)
 }
 
-// One cache per thread, opened the first time that thread answers a request
-fn cache_of_this_thread() Cache {
-    let open = cache
-    if isset(open) : return open
-    let opened = Cache.open(settings.redis)
-    cache = opened
-    return opened
+fn prune_revoked_map(revoked: Map[uint], now: uint) {
+    if revoked.length < 64 : return
+    let expired_keys = Array[String]{}
+    each revoked as exp, key {
+        if exp <= now : expired_keys.append(key)
+    }
+    each expired_keys as key : revoked.remove(key)
+    if revoked.length >= MAX_LOCAL_REVOKED_TOKENS {
+        revoked.clear()
+    }
 }
 
-// One connection per thread, opened the first time that thread answers a request
-fn database_for_this_thread() sql.Db !sql.Error {
-    let db = database
-    if isset(db) : return db
-    let opened = open_database(settings.database) !>
-    database = opened
-    return opened
+fn prune_locked_revoked_map(revoked: locked Map[uint], now: uint) {
+    if revoked.length < 64 : return
+    let expired_keys = Array[String]{}
+    each revoked as exp, key {
+        if exp <= now : expired_keys.append(key)
+    }
+    each expired_keys as key : revoked.remove(key)
+    if revoked.length >= MAX_LOCAL_REVOKED_TOKENS {
+        revoked.clear()
+    }
+}
+
+fn publish_server_config(config: Config) {
+    lock server_state as s {
+        s.has_config = true
+        s.generation++
+        s.database = config.database
+        s.host = config.host
+        s.port = config.port
+        s.secret = config.secret
+        s.session_seconds = config.session_seconds
+        s.redis = config.redis
+        s.login_rate_limit = config.login_rate_limit
+        s.login_ip_rate_limit = config.login_ip_rate_limit
+        s.login_rate_window_seconds = config.login_rate_window_seconds
+        s.revoked.clear()
+    }
+}
+
+struct ServerConfigSnapshot {
+    config: Config
+    generation: uint
+    from_serve: bool
+}
+
+fn read_server_config() ServerConfigSnapshot {
+    let has_config = false
+    let gen: uint = 0
+    let cfg = Config {}
+    lock server_state as s {
+        has_config = s.has_config
+        gen = s.generation
+        if has_config {
+            cfg = Config {
+                database: s.database
+                host: s.host
+                port: s.port
+                secret: s.secret
+                session_seconds: s.session_seconds
+                redis: s.redis
+                login_rate_limit: s.login_rate_limit
+                login_ip_rate_limit: s.login_ip_rate_limit
+                login_rate_window_seconds: s.login_rate_window_seconds
+            }
+        }
+    }
+    if !has_config : cfg = Config.from_environment()
+    return ServerConfigSnapshot { config: cfg, generation: gen, from_serve: has_config }
+}
+
+// One Api instance per thread, opened lazily on first request and refreshed if serve() restarted
+fn api_for_this_thread() Api !ApiError {
+    let snap = read_server_config()
+    let existing = worker_api
+    if isset(existing) && worker_generation == snap.generation {
+        return existing
+    }
+    if isset(existing) {
+        existing.close()
+        worker_api = null
+    }
+
+    snap.config.validate("serve") !>
+    // Migrations already ran once in serve(); only auto-migrate if handle() is called standalone
+    let db = open_database(snap.config.database, !snap.from_serve) !>
+    let cache = Cache.open(snap.config.redis)
+    let created = Api.create(snap.config, db, cache, true, snap.from_serve) ! {
+        cache.close()
+        db.close()
+        throw E
+    }
+    worker_api = created
+    worker_generation = snap.generation
+    return created
 }

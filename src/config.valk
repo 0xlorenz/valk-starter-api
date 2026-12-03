@@ -1,11 +1,20 @@
 use cli
 use valk.core
 
+/// Maximum allowed JWT session lifetime (365 days), preventing timestamp overflow.
++ value MAX_SESSION_SECONDS (31_536_000)
+/// Default failed-login attempts allowed per email within the rate-limit window.
++ value DEFAULT_LOGIN_RATE_LIMIT (5)
+/// Default failed-login attempts allowed per client IP within the rate-limit window.
++ value DEFAULT_LOGIN_IP_RATE_LIMIT (30)
+/// Default login rate-limit window in seconds.
++ value DEFAULT_LOGIN_RATE_WINDOW_SECONDS (60)
+
 /// Everything the program needs to run.
 ///
-/// The server answers on several threads, and a thread starts with its own globals, so the
-/// settings reach the workers through the environment rather than through a value the main
-/// thread happens to hold: `publish` writes them, and every thread reads them back for itself.
+/// Pass a `Config` to `Api.new(config)` for an isolated, non-global handler instance, or to
+/// `serve(config)` to start the multi-threaded HTTP server (which shares the validated config
+/// safely across worker threads without mutating process-wide environment variables).
 + class Config {
     /// Where the database file lives.
     + database: String ("app.db")
@@ -17,42 +26,132 @@ use valk.core
     + secret: String ("")
     /// How long a session token is valid, in seconds.
     + session_seconds: uint (3600)
-    /// `host:port` of a redis to cache in, or "" for none.
+    /// Redis address (`host:port`, `[::1]:6379`, `/path/to/sock`) or URL (`redis://`,
+    /// `rediss://`, `unix://`), or `""` for none.
     + redis: String ("")
+    /// Maximum failed login attempts allowed per email per window (0 disables per-email limit).
+    + login_rate_limit: uint (DEFAULT_LOGIN_RATE_LIMIT)
+    /// Maximum failed login attempts allowed per client IP per window (0 disables per-IP limit).
+    + login_ip_rate_limit: uint (DEFAULT_LOGIN_IP_RATE_LIMIT)
+    /// Length of the login rate-limit window in seconds.
+    + login_rate_window_seconds: uint (DEFAULT_LOGIN_RATE_WINDOW_SECONDS)
 
-    /// Reads the settings from what was typed, falling back to the environment.
-    + static fn from(ctx: cli.Context) Config !cli.Error {
-        let secret = ctx.value("secret")
-        if secret.length == 0 : secret = core.getenv("API_SECRET") !? ""
-        if secret.length == 0 {
-            // A token signed with a secret everyone knows protects nothing
-            throw .missing_argument("--secret is required, or set API_SECRET", ctx.command.path())
+    /// Validates all fields and range bounds, throwing `cli.Error` when invalid.
+    + fn validate(command_path: String ("serve")) void !cli.Error {
+        if this.database.trim().length == 0 {
+            throw .invalid_value("--database cannot be empty", command_path)
         }
-        let redis = ctx.value("redis")
-        if redis.length == 0 : redis = core.getenv("API_REDIS") !? ""
-        return Config {
-            database: ctx.value("database", core.getenv("API_DATABASE") !? "app.db")
-            host: ctx.value("host", "127.0.0.1")
-            port: (ctx.int("port", 8080) !>).to(u16)
-            secret: secret
-            session_seconds: (ctx.int("session-seconds", 3600) !>).to(uint)
-            redis: redis
+        if this.host.trim().length == 0 {
+            throw .invalid_value("--host cannot be empty", command_path)
+        }
+        if this.port == 0 {
+            throw .invalid_value("--port must be between 1 and 65535", command_path)
+        }
+        if this.secret.trim().length == 0 {
+            // A token signed with a secret everyone knows protects nothing
+            throw .missing_argument("--secret is required, or set API_SECRET", command_path)
+        }
+        if this.session_seconds == 0 || this.session_seconds > MAX_SESSION_SECONDS {
+            throw .invalid_value("--session-seconds must be between 1 and " + MAX_SESSION_SECONDS, command_path)
+        }
+        if this.login_rate_window_seconds == 0 {
+            throw .invalid_value("login_rate_window_seconds must be at least 1", command_path)
         }
     }
 
-    /// Reads the settings a thread was started with.
-    + static fn from_environment() Config {
+    /// Returns an independent copy of this config.
+    + fn clone() Config {
         return Config {
-            database: core.getenv("API_DATABASE") !? "app.db"
-            host: core.getenv("API_HOST") !? "127.0.0.1"
-            port: ((core.getenv("API_PORT") !? "8080").to_uint() !? 8080).to(u16)
+            database: this.database
+            host: this.host
+            port: this.port
+            secret: this.secret
+            session_seconds: this.session_seconds
+            redis: this.redis
+            login_rate_limit: this.login_rate_limit
+            login_ip_rate_limit: this.login_ip_rate_limit
+            login_rate_window_seconds: this.login_rate_window_seconds
+        }
+    }
+
+    /// Reads and validates the settings from what was typed, falling back to the environment.
+    + static fn from(ctx: cli.Context) Config !cli.Error {
+        let cmd_path = ctx.command.path()
+
+        let secret = ctx.value("secret")
+        if secret.length == 0 : secret = core.getenv("API_SECRET") !? ""
+        if secret.trim().length == 0 {
+            throw .missing_argument("--secret is required, or set API_SECRET", cmd_path)
+        }
+
+        let redis = ctx.value("redis")
+        if redis.length == 0 : redis = core.getenv("API_REDIS") !? ""
+
+        let database = ctx.value("database")
+        if database.length == 0 : database = core.getenv("API_DATABASE") !? "app.db"
+
+        let host = ctx.value("host")
+        if host.length == 0 : host = core.getenv("API_HOST") !? "127.0.0.1"
+
+        let port_raw = ctx.int("port", 8080) !>
+        if port_raw < 1 || port_raw > 65535 {
+            throw .invalid_value("--port must be between 1 and 65535", cmd_path)
+        }
+
+        let session_raw = ctx.int("session-seconds", 3600) !>
+        if session_raw < 1 || session_raw > MAX_SESSION_SECONDS.to(int) {
+            throw .invalid_value("--session-seconds must be between 1 and " + MAX_SESSION_SECONDS, cmd_path)
+        }
+
+        let cfg = Config {
+            database: database
+            host: host
+            port: port_raw.to(u16)
+            secret: secret
+            session_seconds: session_raw.to(uint)
+            redis: redis
+        }
+        cfg.validate(cmd_path) !>
+        return cfg
+    }
+
+    /// Reads the settings from environment variables, falling back to safe defaults for missing
+    /// or out-of-range values.
+    + static fn from_environment() Config {
+        let port: u16 = 8080
+        let raw_port = core.getenv("API_PORT") !? ""
+        if raw_port.length > 0 {
+            let parsed_port = raw_port.trim().to_uint() !? 0
+            if parsed_port >= 1 && parsed_port <= 65535 : port = parsed_port.to(u16)
+        }
+
+        let session_seconds: uint = 3600
+        let raw_session = core.getenv("API_SESSION_SECONDS") !? ""
+        if raw_session.length > 0 {
+            let parsed_session = raw_session.trim().to_uint() !? 0
+            if parsed_session >= 1 && parsed_session <= MAX_SESSION_SECONDS : session_seconds = parsed_session
+        }
+
+        let database = core.getenv("API_DATABASE") !? "app.db"
+        if database.trim().length == 0 : database = "app.db"
+
+        let host = core.getenv("API_HOST") !? "127.0.0.1"
+        if host.trim().length == 0 : host = "127.0.0.1"
+
+        return Config {
+            database: database
+            host: host
+            port: port
             secret: core.getenv("API_SECRET") !? ""
-            session_seconds: (core.getenv("API_SESSION_SECONDS") !? "3600").to_uint() !? 3600
+            session_seconds: session_seconds
             redis: core.getenv("API_REDIS") !? ""
         }
     }
 
-    /// Writes the settings where every thread of this process can read them.
+    /// Writes the settings into process environment variables.
+    ///
+    /// Prefer `serve(config)` or `Api.new(config)` over calling `publish()` once background
+    /// threads are running, as mutating environment variables is not thread-safe on POSIX.
     + fn publish() {
         core.setenv("API_DATABASE", this.database) _
         core.setenv("API_HOST", this.host) _

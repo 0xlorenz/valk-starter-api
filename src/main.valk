@@ -1,30 +1,40 @@
 use cli
 
-// A small JSON API, built out of the valk packages: cli for the command line, sql and sqlite for
-// storage, redis for caching, jwt for sessions, uuid for ids and metrics for Prometheus.
-fn main(args: Array[String]) {
-    let app = cli.App.new("api", "A small JSON API", "0.2.0")
+/// The CLI version reported by `--version`.
++ value VERSION ("0.2.2")
+
+/// Builds the CLI application with `serve`, `migrate`, `user`, `help`, and `completion` commands.
++ fn build_app() cli.App {
+    let app = cli.App.new("api", "A small JSON API", VERSION)
     app.root.description = "Every command takes --help. The secret that signs session tokens comes from --secret or API_SECRET."
 
-    database_options(app.root)
+    app.root.add_option(cli.Option {
+        long: "database"
+        short: "d"
+        help: "The database file"
+        default: "app.db"
+        placeholder: "file"
+        env: "API_DATABASE"
+        global: true
+    })
 
     let serve_command = cli.Command.new("serve", "Answer requests until stopped")
-    database_options(serve_command)
-    serve_command.option("host", "H", "The address to listen on", "127.0.0.1", "host")
-    serve_command.option("port", "p", "The port to listen on", "8080", "port")
-    serve_command.option("session-seconds", "", "How long a token is valid", "3600", "seconds")
+    serve_command.option("host", "H", "The address to listen on", "127.0.0.1", "host", "API_HOST")
+    serve_command.option("port", "p", "The port to listen on", "8080", "port", "API_PORT")
+    serve_command.option("session-seconds", "", "How long a token is valid", "3600", "seconds", "API_SESSION_SECONDS")
+    serve_command.option("secret", "s", "The secret that signs session tokens", "", "secret", "API_SECRET")
+    serve_command.option("redis", "r", "Redis address or URL to cache in", "", "address", "API_REDIS")
     serve_command.on_run(fn(ctx: cli.Context) i32 !cli.Error {
         let config = Config.from(ctx) !>
         println("Listening on http://" + config.host + ":" + config.port)
         serve(config) ! {
-            println("The server stopped")
+            println("error: server failed (" + E.to_string() + ")")
             return 1
         }
         return 0
     })
 
     let migrate_command = cli.Command.new("migrate", "Bring the database up to date")
-    database_options(migrate_command)
     migrate_command.on_run(fn(ctx: cli.Context) i32 !cli.Error {
         let db = open_database(ctx.value("database", "app.db")) ! {
             println("error: " + E.message)
@@ -36,8 +46,8 @@ fn main(args: Array[String]) {
     })
 
     let user_command = cli.Command.new("user", "Look after the accounts")
+
     let user_create = cli.Command.new("create", "Make an account")
-    database_options(user_create)
     user_create.argument("email", "The email to log in with", true)
     user_create.argument("password", "The password to log in with", true)
     user_create.on_run(fn(ctx: cli.Context) i32 !cli.Error {
@@ -53,16 +63,26 @@ fn main(args: Array[String]) {
         println("created " + user.email + " as " + user.id.to_string())
         return 0
     })
+
     let user_list = cli.Command.new("list", "List the accounts, newest first")
-    database_options(user_list)
-    user_list.option("limit", "n", "How many to show", "20", "count")
+    user_list.option("limit", "n", "How many to show (1-" + MAX_LIST_LIMIT + ")", "20", "count")
+    user_list.option("offset", "", "How many accounts to skip", "0", "count")
+    user_list.option("before", "", "Show accounts older than this user id", "", "id")
     user_list.on_run(fn(ctx: cli.Context) i32 !cli.Error {
+        let limit_raw = ctx.int("limit", 20) !>
+        if limit_raw < 1 || limit_raw > MAX_LIST_LIMIT.to(int) {
+            throw .invalid_value("--limit must be between 1 and " + MAX_LIST_LIMIT, ctx.command.path())
+        }
+        let offset_raw = ctx.int("offset", 0) !>
+        if offset_raw < 0 {
+            throw .invalid_value("--offset must be 0 or greater", ctx.command.path())
+        }
         let db = open_database(ctx.value("database", "app.db")) ! {
             println("error: " + E.message)
             return 1
         }
         defer db.close()
-        let users = list_users(db, (ctx.int("limit", 20) !>).to(uint)) ! {
+        let users = list_users(db, limit_raw.to(uint), offset_raw.to(uint), ctx.value("before")) ! {
             println("error: " + E.message)
             return 1
         }
@@ -70,19 +90,51 @@ fn main(args: Array[String]) {
         if users.length == 0 : println("no accounts yet")
         return 0
     })
+
+    let user_delete = cli.Command.new("delete", "Delete an account by email or id")
+    user_delete.alias("rm")
+    user_delete.argument("target", "The email address or user id to delete", true)
+    user_delete.on_run(fn(ctx: cli.Context) i32 !cli.Error {
+        let target = ctx.arg("target").trim()
+        if target.bytes == 0 {
+            throw .missing_argument("Provide an email address or user id", ctx.command.path())
+        }
+        let db = open_database(ctx.value("database", "app.db")) ! {
+            println("error: " + E.message)
+            return 1
+        }
+        defer db.close()
+        let removed = target.contains("@")
+            ? (delete_user_by_email(db, target) ! {
+                println("error: " + E.message)
+                return 1
+            })
+            : (delete_user(db, target) ! {
+                println("error: " + E.message)
+                return 1
+            })
+        if !removed {
+            println("error: no account matches '" + target + "'")
+            return 1
+        }
+        println("deleted " + target)
+        return 0
+    })
+
     user_command.command(user_create)
     user_command.command(user_list)
+    user_command.command(user_delete)
 
     app.root.command(serve_command)
     app.root.command(migrate_command)
     app.root.command(user_command)
+    app.add_help_command()
     app.add_completion_command()
-    exit(app.run(args))
+    return app
 }
 
-// The options every command needs to find the database, and the secret that signs tokens
-fn database_options(command: cli.Command) {
-    command.option("database", "d", "The database file", "app.db", "file", "API_DATABASE")
-    command.option("secret", "s", "The secret that signs session tokens", "", "secret", "API_SECRET")
-    command.option("redis", "r", "host:port of a redis to cache in", "", "address", "API_REDIS")
+// A small JSON API, built out of the valk packages: cli for the command line, sql and sqlite for
+// storage, redis for caching, jwt for sessions, uuid for ids and metrics for Prometheus.
+fn main(args: Array[String]) {
+    exit(build_app().run(args))
 }
