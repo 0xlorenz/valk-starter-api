@@ -79,19 +79,19 @@ use valk.core
         let cmd_path = ctx.command.path()
 
         let secret = ctx.value("secret")
-        if secret.length == 0 : secret = core.getenv("API_SECRET") !? ""
+        if secret.length == 0 : secret = core.getenv("API_SECRET") ! ""
         if secret.trim().length == 0 {
             throw .missing_argument("--secret is required, or set API_SECRET", cmd_path)
         }
 
         let redis = ctx.value("redis")
-        if redis.length == 0 : redis = core.getenv("API_REDIS") !? ""
+        if redis.length == 0 : redis = core.getenv("API_REDIS") ! ""
 
         let database = ctx.value("database")
-        if database.length == 0 : database = core.getenv("API_DATABASE") !? "app.db"
+        if database.length == 0 : database = core.getenv("API_DATABASE") ! "app.db"
 
         let host = ctx.value("host")
-        if host.length == 0 : host = core.getenv("API_HOST") !? "127.0.0.1"
+        if host.length == 0 : host = core.getenv("API_HOST") ! "127.0.0.1"
 
         let port_raw = ctx.int("port", 8080) !>
         if port_raw < 1 || port_raw > 65535 {
@@ -119,32 +119,32 @@ use valk.core
     /// or out-of-range values.
     + static fn from_environment() Config {
         let port: u16 = 8080
-        let raw_port = core.getenv("API_PORT") !? ""
+        let raw_port = core.getenv("API_PORT") ! ""
         if raw_port.length > 0 {
-            let parsed_port = raw_port.trim().to_uint() !? 0
+            let parsed_port = raw_port.trim().to_uint() ! 0
             if parsed_port >= 1 && parsed_port <= 65535 : port = parsed_port.to(u16)
         }
 
         let session_seconds: uint = 3600
-        let raw_session = core.getenv("API_SESSION_SECONDS") !? ""
+        let raw_session = core.getenv("API_SESSION_SECONDS") ! ""
         if raw_session.length > 0 {
-            let parsed_session = raw_session.trim().to_uint() !? 0
+            let parsed_session = raw_session.trim().to_uint() ! 0
             if parsed_session >= 1 && parsed_session <= MAX_SESSION_SECONDS : session_seconds = parsed_session
         }
 
-        let database = core.getenv("API_DATABASE") !? "app.db"
+        let database = core.getenv("API_DATABASE") ! "app.db"
         if database.trim().length == 0 : database = "app.db"
 
-        let host = core.getenv("API_HOST") !? "127.0.0.1"
+        let host = core.getenv("API_HOST") ! "127.0.0.1"
         if host.trim().length == 0 : host = "127.0.0.1"
 
         return Config {
             database: database
             host: host
             port: port
-            secret: core.getenv("API_SECRET") !? ""
+            secret: core.getenv("API_SECRET") ! ""
             session_seconds: session_seconds
-            redis: core.getenv("API_REDIS") !? ""
+            redis: core.getenv("API_REDIS") ! ""
         }
     }
 

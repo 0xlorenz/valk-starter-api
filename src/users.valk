@@ -72,7 +72,7 @@ value DUMMY_PASSWORD_HASH ("$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAA
         i++
     }
 
-    let at = at_pos ?! throw .unknown("'" + trimmed + "' is not an email address")
+    let at = at_pos ?? throw .unknown("'" + trimmed + "' is not an email address")
     // Local part: 1..=64 bytes
     if at == 0 || at > 64 {
         throw .unknown("'" + trimmed + "' is not a valid email address")

@@ -192,7 +192,7 @@ struct RequestContext {
 
     /// Handles an `http.Request` using this instance's database, cache, and JWT keys.
     + fn handle(req: http.Request) http.Response {
-        let auth = req.header("Authorization") !? ""
+        let auth = req.header("Authorization") ! ""
         let peer_ip = extract_peer_ip(req)
         return this.handle_context(RequestContext {
             method: req.method
@@ -212,7 +212,7 @@ struct RequestContext {
         headers: ?http.Headers (null),
         peer_ip: String ("")
     ) http.Response {
-        let auth = isset(headers) ? (headers.get("Authorization") !? "") : ""
+        let auth = isset(headers) ? (headers.get("Authorization") ! "") : ""
         return this.handle_context(RequestContext {
             method: method
             path: path
@@ -291,7 +291,7 @@ struct RequestContext {
         if this.use_shared_revocation {
             let found_shared = false
             lock server_state as s {
-                let exp = s.revoked.get(jti) !? 0
+                let exp = s.revoked.get(jti) ! 0
                 if exp > now {
                     found_shared = true
                 } else if exp > 0 {
@@ -300,7 +300,7 @@ struct RequestContext {
             }
             if found_shared : return true
         } else {
-            let exp = this.revoked_local.get(jti) !? 0
+            let exp = this.revoked_local.get(jti) ! 0
             if exp > now : return true
             if exp > 0 : this.revoked_local.remove(jti)
         }

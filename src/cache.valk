@@ -165,7 +165,7 @@ value RATE_LIMIT_LUA ("local c = redis.call('INCR', KEYS[1]) if c == 1 or redis.
     + fn limit_count(key: String) uint {
         let raw = this.get(key)
         if !isset(raw) : return 0
-        return raw.to_uint() !? 0
+        return raw.to_uint() ! 0
     }
 
     /// Returns whether `key` has already reached or exceeded `limit` without incrementing it.
@@ -272,7 +272,7 @@ value RATE_LIMIT_LUA ("local c = redis.call('INCR', KEYS[1]) if c == 1 or redis.
     }
 
     fn eval_and_cache_rate_limit(con: redis.Connection, keys: Array[String], args: Array[String]) uint !redis.Error {
-        let sha = con.script_load(RATE_LIMIT_LUA) !? ""
+        let sha = con.script_load(RATE_LIMIT_LUA) ! ""
         if sha.length > 0 {
             this.rate_limit_sha = sha
             let reply = con.evalsha(sha, keys, args) !>

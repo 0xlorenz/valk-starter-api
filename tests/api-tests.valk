@@ -11,8 +11,8 @@ value DEFAULT_TEST_PORT (8431)
 value TEST_REDIS ("127.0.0.1:6399")
 
 fn test_port() u16 {
-    let raw = core.getenv("API_TEST_PORT") !? ""
-    let parsed = raw.trim().to_uint() !? 0
+    let raw = core.getenv("API_TEST_PORT") ! ""
+    let parsed = raw.trim().to_uint() ! 0
     if parsed >= 1 && parsed <= 65535 : return parsed.to(u16)
     return DEFAULT_TEST_PORT
 }
@@ -123,7 +123,7 @@ synctest "The API answers over HTTP" {
         return
     }
     assert(created.status == 201)
-    assert((created.headers.get("cache-control") !? "") == "no-store")
+    assert((created.headers.get("cache-control") ! "") == "no-store")
     assert(!created.body.contains("password_hash"))
     let user = json.decode(created.body) ! { assert(false) return }
     let id = user["id"].string
@@ -133,7 +133,7 @@ synctest "The API answers over HTTP" {
     // The same email twice is refused, and says why
     let again = post_json(port, "/users", "{\"email\":\"ada@example.com\",\"password\":\"a-good-password\"}") ! { assert(false) return }
     assert(again.status == 409)
-    assert((json.decode(again.body) !? json.new_null())["error"].string == "taken")
+    assert((json.decode(again.body) ! json.new_null())["error"].string == "taken")
 
     // A password that is too short is refused before anything is written
     let weak = post_json(port, "/users", "{\"email\":\"bob@example.com\",\"password\":\"short\"}") ! { assert(false) return }
@@ -147,26 +147,26 @@ synctest "The API answers over HTTP" {
     // Invalid JSON is refused cleanly
     let bad_json = post_json(port, "/users", "not-json") ! { assert(false) return }
     assert(bad_json.status == 400)
-    assert((json.decode(bad_json.body) !? json.new_null())["error"].string == "invalid")
+    assert((json.decode(bad_json.body) ! json.new_null())["error"].string == "invalid")
 
     // Logging in gives a token (and identical 401 responses for wrong password vs unknown email)
     let denied_pw = post_json(port, "/login", "{\"email\":\"ada@example.com\",\"password\":\"not-the-password\"}") ! { assert(false) return }
     assert(denied_pw.status == 401)
-    assert((denied_pw.headers.get("cache-control") !? "") == "no-store")
+    assert((denied_pw.headers.get("cache-control") ! "") == "no-store")
     let denied_unknown = post_json(port, "/login", "{\"email\":\"nobody@example.com\",\"password\":\"not-the-password\"}") ! { assert(false) return }
     assert(denied_unknown.status == 401)
     assert(denied_pw.body == denied_unknown.body)
 
     let signed_in = post_json(port, "/login", "{\"email\":\"ADA@example.com\",\"password\":\"a-good-password\"}") ! { assert(false) return }
     assert(signed_in.status == 200)
-    assert((signed_in.headers.get("cache-control") !? "") == "no-store")
-    let token = (json.decode(signed_in.body) !? json.new_null())["token"].string
+    assert((signed_in.headers.get("cache-control") ! "") == "no-store")
+    let token = (json.decode(signed_in.body) ! json.new_null())["token"].string
     assert(token.split(".").length == 3)
 
     // Which the API reads back, including case-insensitive Bearer scheme (RFC 9110)
     let me = get_json(port, "/me", token) ! { assert(false) return }
     assert(me.status == 200)
-    assert((me.headers.get("cache-control") !? "") == "no-store")
+    assert((me.headers.get("cache-control") ! "") == "no-store")
     assert(!me.body.contains("password_hash"))
     let who = json.decode(me.body) ! { assert(false) return }
     assert(who["id"].string == id)
@@ -186,7 +186,7 @@ synctest "The API answers over HTTP" {
     let expired_tok = sign_test_jwt("{\"sub\":\"" + id + "\",\"exp\":" + (now - 10) + "}", secret)
     let exp_res = get_json(port, "/me", expired_tok) ! { assert(false) return }
     assert(exp_res.status == 401)
-    assert((json.decode(exp_res.body) !? json.new_null())["error"].string == "expired")
+    assert((json.decode(exp_res.body) ! json.new_null())["error"].string == "expired")
 
     let no_exp_tok = sign_test_jwt("{\"sub\":\"" + id + "\"}", secret)
     assert((get_json(port, "/me", no_exp_tok) ! { assert(false) return }).status == 401)
@@ -202,24 +202,24 @@ synctest "The API answers over HTTP" {
 
     let patched = http_json("PATCH", port, "/me", "{\"email\":\"ada.lovelace@example.com\",\"password\":\"new-strong-password\",\"current_password\":\"a-good-password\"}", "Bearer " + token) ! { assert(false) return }
     assert(patched.status == 200)
-    assert((json.decode(patched.body) !? json.new_null())["email"].string == "ada.lovelace@example.com")
+    assert((json.decode(patched.body) ! json.new_null())["email"].string == "ada.lovelace@example.com")
 
     // GET /me immediately reflects the updated email (cache was invalidated)
     let me_after_patch = get_json(port, "/me", token) ! { assert(false) return }
     assert(me_after_patch.status == 200)
-    assert((json.decode(me_after_patch.body) !? json.new_null())["email"].string == "ada.lovelace@example.com")
+    assert((json.decode(me_after_patch.body) ! json.new_null())["email"].string == "ada.lovelace@example.com")
 
     // POST /logout revokes the token immediately
     let logged_out = post_json(port, "/logout", "", token) ! { assert(false) return }
     assert(logged_out.status == 204)
     let after_logout = get_json(port, "/me", token) ! { assert(false) return }
     assert(after_logout.status == 401)
-    assert((json.decode(after_logout.body) !? json.new_null())["error"].string == "revoked")
+    assert((json.decode(after_logout.body) ! json.new_null())["error"].string == "revoked")
 
     // Login again with the updated email & password
     let relogin = post_json(port, "/login", "{\"email\":\"ada.lovelace@example.com\",\"password\":\"new-strong-password\"}") ! { assert(false) return }
     assert(relogin.status == 200)
-    let token2 = (json.decode(relogin.body) !? json.new_null())["token"].string
+    let token2 = (json.decode(relogin.body) ! json.new_null())["token"].string
 
     // Health says what it knows
     let health = get_json(port, "/health") ! { assert(false) return }
@@ -232,13 +232,13 @@ synctest "The API answers over HTTP" {
     // Wrong method on an existing route returns 405 with Allow header
     let wrong_method = post_json(port, "/health", "{}") ! { assert(false) return }
     assert(wrong_method.status == 405)
-    assert((json.decode(wrong_method.body) !? json.new_null())["error"].string == "method_not_allowed")
-    assert((wrong_method.headers.get("allow") !? "") == "GET")
+    assert((json.decode(wrong_method.body) ! json.new_null())["error"].string == "method_not_allowed")
+    assert((wrong_method.headers.get("allow") ! "") == "GET")
 
     // Anything else is a 404 with a message rather than a stack trace
     let missing = get_json(port, "/nothing-here") ! { assert(false) return }
     assert(missing.status == 404)
-    assert((json.decode(missing.body) !? json.new_null())["error"].string == "not_found")
+    assert((json.decode(missing.body) ! json.new_null())["error"].string == "not_found")
 
     // Prometheus metrics are served by the middleware and count earlier requests
     let m = get_json(port, "/metrics") ! { assert(false) return }
@@ -269,9 +269,9 @@ synctest "The API answers over HTTP" {
             }
             statuses.append(answer.status.to(uint))
         }
-        assert((statuses.get(0) !? 0) == 401)
-        assert((statuses.get(4) !? 0) == 401)
-        assert((statuses.get(5) !? 0) == 429)
+        assert((statuses.get(0) ! 0) == 401)
+        assert((statuses.get(4) ! 0) == 401)
+        assert((statuses.get(5) ! 0) == 429)
 
         // Successful login resets the failed-attempt counter for that email
         let reset_email = "reset-" + time.unix_ms() + "@example.com"
@@ -363,25 +363,25 @@ test "Composable Api handle isolates instances, enforces limits, and maps DB err
     let big_body = repeat_char("x", api.MAX_REQUEST_BODY_BYTES + 1)
     let too_big = app1.dispatch("POST", "/users", big_body)
     assert(too_big.status == 413)
-    assert((json.decode(too_big.body) !? json.new_null())["error"].string == "too_large")
+    assert((json.decode(too_big.body) ! json.new_null())["error"].string == "too_large")
 
     // Token for a deleted / nonexistent account returns 401 denied
     let ghost_exp = (time.unix_ms() / 1000) + 60
     let ghost_tok = sign_test_jwt("{\"sub\":\"00000000-0000-7000-8000-000000000000\",\"exp\":" + ghost_exp + "}", cfg1.secret)
     let ghost_res = app1.dispatch("GET", "/me", "", http.Headers { "Authorization" => "Bearer " + ghost_tok })
     assert(ghost_res.status == 401)
-    assert((json.decode(ghost_res.body) !? json.new_null())["error"].string == "denied")
+    assert((json.decode(ghost_res.body) ! json.new_null())["error"].string == "denied")
 
     // Login, logout revocation, and profile update all work directly in-process
     let login_res = app1.dispatch("POST", "/login", "{\"email\":\"alice@example.com\",\"password\":\"strong-password\"}")
     assert(login_res.status == 200)
-    let tok = (json.decode(login_res.body) !? json.new_null())["token"].string
+    let tok = (json.decode(login_res.body) ! json.new_null())["token"].string
 
     let logout_res = app1.dispatch("POST", "/logout", "", http.Headers { "Authorization" => "bearer " + tok })
     assert(logout_res.status == 204)
     let revoked_res = app1.dispatch("GET", "/me", "", http.Headers { "Authorization" => "Bearer " + tok })
     assert(revoked_res.status == 401)
-    assert((json.decode(revoked_res.body) !? json.new_null())["error"].string == "revoked")
+    assert((json.decode(revoked_res.body) ! json.new_null())["error"].string == "revoked")
 
     // Closing the DB behind Api.with_handles must yield 503 everywhere without leaking DB paths
     let path3 = __DIR__ + "/tmp-inst-closed.db"
@@ -392,12 +392,12 @@ test "Composable Api handle isolates instances, enforces limits, and maps DB err
     let app3 = api.Api.with_handles(cfg3, db3, cache3, false) ! { assert(false) return }
     let valid_login = app3.dispatch("POST", "/users", "{\"email\":\"carol@example.com\",\"password\":\"strong-password\"}")
     assert(valid_login.status == 201)
-    let tok3 = (json.decode(app3.dispatch("POST", "/login", "{\"email\":\"carol@example.com\",\"password\":\"strong-password\"}").body) !? json.new_null())["token"].string
+    let tok3 = (json.decode(app3.dispatch("POST", "/login", "{\"email\":\"carol@example.com\",\"password\":\"strong-password\"}").body) ! json.new_null())["token"].string
     db3.close()
 
     let health_err = app3.dispatch("GET", "/health")
     assert(health_err.status == 503)
-    assert((json.decode(health_err.body) !? json.new_null())["status"].string == "error")
+    assert((json.decode(health_err.body) ! json.new_null())["status"].string == "error")
 
     let reg_err = app3.dispatch("POST", "/users", "{\"email\":\"dave@example.com\",\"password\":\"strong-password\"}")
     assert(reg_err.status == 503)
@@ -617,7 +617,7 @@ test "Users are stored with UUIDv7 ids, bounded inputs, pagination, and lifecycl
     let page2 = api.list_users(worker_db, 2, 2) ! { assert(false) return }
     assert(page1.length == 2)
     assert(page2.length == 1)
-    assert((api.count_users(worker_db) !? 0) == 3)
+    assert((api.count_users(worker_db) ! 0) == 3)
 
     let cursor_page = api.list_users(worker_db, 10, 0, third.id.to_string()) ! { assert(false) return }
     assert(cursor_page.length == 2)
@@ -629,10 +629,10 @@ test "Users are stored with UUIDv7 ids, bounded inputs, pagination, and lifecycl
     assert(signed_new.id == first.id)
 
     // Delete by id and by email
-    assert(api.delete_user(worker_db, second.id.to_string()) !? false)
-    assert(!(api.delete_user(worker_db, second.id.to_string()) !? true))
-    assert(api.delete_user_by_email(worker_db, "charlie@example.com") !? false)
-    assert((api.count_users(worker_db) !? 0) == 1)
+    assert(api.delete_user(worker_db, second.id.to_string()) ! false)
+    assert(!(api.delete_user(worker_db, second.id.to_string()) ! true))
+    assert(api.delete_user_by_email(worker_db, "charlie@example.com") ! false)
+    assert((api.count_users(worker_db) ! 0) == 1)
 
     worker_db.close()
     db.close()
