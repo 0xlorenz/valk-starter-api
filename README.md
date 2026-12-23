@@ -112,3 +112,7 @@ make cache       # starts Redis on 127.0.0.1:6399 for cache, TTL, and rate-limit
 make test
 make cache-down  # stops and removes the test Redis container
 ```
+
+## License
+
+[MIT](LICENSE).
