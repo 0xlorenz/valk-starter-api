@@ -11,44 +11,44 @@
         "cli": {
             "src": "github.com/0xlorenz/valk-cli",
             "version": "0.4.x",
-            "current": "0.4.3",
-            "current_hash": "dba9bad170483ad173bf9ac745ddfb26ca574fd9"
+            "current": "0.4.5",
+            "current_hash": "624bfef99d4519e74147d9e8d0dc0dba8a5f1fad"
         },
         "sql": {
             "src": "github.com/0xlorenz/valk-sql",
             "version": "0.5.x",
-            "current": "0.5.2",
-            "current_hash": "d5ade84b0ce57331abe675ef5b0548fe54bdf23b"
+            "current": "0.5.4",
+            "current_hash": "f63420fac30e656758a8e68bb992c7841629a9c1"
         },
         "sqlite": {
             "src": "github.com/0xlorenz/valk-sqlite",
             "version": "0.7.x",
-            "current": "0.7.5",
-            "current_hash": "b0c86d2172fcfd80c63565a606dc5bbb130cefb7"
+            "current": "0.7.7",
+            "current_hash": "b0164babd997ea4eb570084a95de6c9401ac7060"
         },
         "redis": {
             "src": "github.com/0xlorenz/valk-redis",
             "version": "0.7.x",
-            "current": "0.7.2",
-            "current_hash": "beb8141ab5d65701d9f6e63528b57b913c78492d"
+            "current": "0.7.4",
+            "current_hash": "945518ea0132c251bd0f37c6165751982bacddd7"
         },
         "jwt": {
             "src": "github.com/0xlorenz/valk-jwt",
             "version": "0.5.x",
-            "current": "0.5.3",
-            "current_hash": "6f107f7d1fa2c8d3285a781e44f62dd6d96acd8d"
+            "current": "0.5.5",
+            "current_hash": "b4aaedaa26fb85bbb81a573dc09ca4757b43e47d"
         },
         "uuid": {
             "src": "github.com/0xlorenz/valk-uuid",
             "version": "0.3.x",
-            "current": "0.3.2",
-            "current_hash": "966f92ff117de0879fdde2cc3bfca58eafe47607"
+            "current": "0.3.4",
+            "current_hash": "ee2b7f1b2aace4d3dc7099bd846b763729d110ed"
         },
         "metrics": {
             "src": "github.com/0xlorenz/valk-metrics",
             "version": "0.1.x",
-            "current": "0.1.4",
-            "current_hash": "23603057edf9c62a4e8a92eab7fab828d6cd3b24"
+            "current": "0.1.6",
+            "current_hash": "da67e3ce5a97b9c9017b075d26527898bffcfb80"
         }
     }
 }
